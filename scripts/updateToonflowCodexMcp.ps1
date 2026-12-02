@@ -34,6 +34,27 @@ if ($manifest.schemaVersion -ne 1 -or $manifest.server -ne "toonflow" -or -not $
   throw "MCP 工具清单结构无效或目标服务不是 toonflow"
 }
 
+$groupNames = @("read", "write", "reviewSubmission", "creatorApproval", "mediaGeneration")
+if (-not $manifest.permissionGroups) { throw "MCP 工具清单缺少显式 permissionGroups" }
+$groupToolList = @()
+foreach ($groupName in $groupNames) {
+  $groupValue = $manifest.permissionGroups.$groupName
+  if ($null -eq $groupValue -or $groupValue -is [string]) { throw "permissionGroups.$groupName 必须是工具名称数组" }
+  $groupTools = @($groupValue)
+  $invalidGroupTools = @($groupTools | Where-Object { $_ -isnot [string] -or $_ -notmatch "^[A-Za-z][A-Za-z0-9]*$" })
+  if ($invalidGroupTools.Count -gt 0) { throw "permissionGroups.$groupName 只能包含明确工具名称" }
+  $groupToolList += $groupTools
+}
+if (@($groupToolList | Sort-Object -Unique).Count -ne $groupToolList.Count) {
+  throw "一个 MCP 工具只能归属一个权限组"
+}
+if (@($manifest.permissionGroups.creatorApproval).Count -gt 0 -or @($manifest.permissionGroups.mediaGeneration).Count -gt 0) {
+  throw "阶段2不开放创作者审批或媒体生成工具权限"
+}
+if (@($manifest.permissionGroups.reviewSubmission).Count -ne 1 -or $manifest.permissionGroups.reviewSubmission[0] -ne "submitDramaReview") {
+  throw "reviewSubmission 仅能开放 submitDramaReview"
+}
+
 $tools = @($manifest.enabledTools)
 $invalidTools = @($tools | Where-Object { $_ -isnot [string] -or $_ -notmatch "^[A-Za-z][A-Za-z0-9]*$" })
 if ($tools.Count -eq 0 -or $invalidTools.Count -gt 0) {
@@ -41,6 +62,11 @@ if ($tools.Count -eq 0 -or $invalidTools.Count -gt 0) {
 }
 if ($tools.Count -ne @($tools | Sort-Object -Unique).Count) {
   throw "工具清单包含重复项，请先修正版本库中的 toonflowMcpTools.json"
+}
+$groupToolSet = @($groupToolList | Sort-Object)
+$enabledToolSet = @($tools | Sort-Object)
+if (@(Compare-Object -ReferenceObject $groupToolSet -DifferenceObject $enabledToolSet).Count -gt 0) {
+  throw "enabledTools 必须与 permissionGroups 的工具并集完全一致"
 }
 
 $toolArray = ConvertTo-Json -InputObject $tools -Compress

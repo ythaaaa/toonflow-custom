@@ -11,7 +11,8 @@
         <el-collapse><el-collapse-item title="高级设置" name="advanced"><div class="advancedFields"><el-form-item label="时长（秒）"><el-input-number v-model="draft.duration" :min="1" :max="600" /></el-form-item><el-form-item label="景别"><el-input v-model="draft.size" /></el-form-item><el-form-item label="机位"><el-input v-model="draft.angle" /></el-form-item></div></el-collapse-item></el-collapse>
         <el-form-item label="GPT 会员生图">
           <div class="imageTarget"><span>应用生成图片为</span><el-select v-model="imageTarget" aria-label="图片关联类型"><el-option label="镜头首帧" value="firstFrame" /><el-option label="镜头尾帧" value="lastFrame" /><el-option label="镜头参考图" value="reference" /></el-select></div>
-          <gptImageGenerator
+          <el-alert v-if="!g1Approved" title="当前分集剧本通过 G1 后，才能为正式镜头提交生图任务。" type="warning" :closable="false" />
+          <gptImageGenerator v-else
             v-model:prompt="prompt"
             v-model:aspectRatio="aspectRatio"
             :projectId="state.project.id"
@@ -66,7 +67,7 @@ import { IconPhoto } from "@tabler/icons-vue";
 import gptImageGenerator from "@/components/drama/gptImageGenerator.vue";
 import mentionThumbnail from "@/components/agent/mentionThumbnail.vue";
 import useWorkspaceFiles from "@/lib/workspaceFiles";
-import { saveDramaProject, updateShot, type DramaAsset, type DramaProject, type DramaShot } from "@/lib/dramaWorkspace";
+import { getDramaReviewStatus, saveDramaProject, updateShot, type DramaAsset, type DramaProject, type DramaShot } from "@/lib/dramaWorkspace";
 import { dramaCharacterDisplayName, type DramaCanvasBinding, type DramaCanvasState } from "@/lib/dramaCanvas";
 import type { DramaWorkspaceFiles } from "@toonflow/drama-workspace";
 
@@ -79,6 +80,7 @@ const visible = ref(true);
 const saving = ref(false);
 const generatedPersistedPath = ref("");
 const saveError = ref("");
+const g1Approved = ref(false);
 const imageTarget = ref<"firstFrame" | "lastFrame" | "reference">("firstFrame");
 const prompt = ref("");
 const aspectRatio = ref("16:9");
@@ -173,7 +175,9 @@ function imageMimeType(path: string) {
   return extension === "png" ? "image/png" : extension === "jpg" || extension === "jpeg" ? "image/jpeg" : extension === "webp" ? "image/webp" : "";
 }
 
-watch(() => [props.binding.shotId, props.state] as const, () => {
+let reviewRequest = 0;
+watch(() => [props.binding.shotId, props.state] as const, async () => {
+  const request = ++reviewRequest;
   const current = shot.value;
   if (!current) { draft.value = undefined; return; }
   draft.value = structuredClone(current);
@@ -181,6 +185,13 @@ watch(() => [props.binding.shotId, props.state] as const, () => {
   aspectRatio.value = ["1:1", "16:9", "9:16"].includes(current.aspectRatio ?? "") ? current.aspectRatio! : "16:9";
   generatedPersistedPath.value = latestGeneratedAsset.value?.referencePath ?? "";
   saveError.value = "";
+  g1Approved.value = false;
+  try {
+    const status = await getDramaReviewStatus(useWorkspaceFiles(props.state.directory), props.state.project, props.state.episodeId);
+    if (request === reviewRequest) g1Approved.value = status.gates.find(item => item.gate === "G1")?.status === "已通过";
+  } catch (error) {
+    if (request === reviewRequest) saveError.value = error instanceof Error ? error.message : "读取 G1 状态失败";
+  }
 }, { immediate: true });
 
 function makePrompt(current: DramaShot) {

@@ -1,5 +1,15 @@
 export type DramaStatus = "草稿" | "待审核" | "已确认" | "已归档";
 export type DramaProductionStatus = "待制作" | "制作中" | "已完成";
+export type DramaReviewGate = "G1" | "G2" | "G3" | "G4";
+export type DramaReviewStatus = "未开始" | "创作中" | "待审核" | "已通过" | "已退回" | "修改中" | "已过期";
+export type DramaReviewObjectType = "scriptVersion" | "asset" | "character" | "scene" | "shot" | "videoSegment";
+export type DramaReviewDependency = { gate: DramaReviewGate; objectType: DramaReviewObjectType | "scriptCue"; objectId: string; version: string; fingerprint: string; cue?: string };
+export type DramaReviewRecord = {
+  id: string; requestId: string; projectId: string; episodeId: string; gate: DramaReviewGate; objectType: DramaReviewObjectType; objectId: string;
+  objectVersion: string; fingerprint: string; currentObjectVersion?: string; currentFingerprint?: string; invalidatedBy?: string;
+  status: DramaReviewStatus; opinion: string; actor: "codex" | "creator" | "system";
+  createdAt: string; submittedAt?: string; reviewedAt?: string; upstreamDependencies: DramaReviewDependency[];
+};
 export type DramaWorkspaceFiles = {
   list(path?: string): Promise<{ entries: { name: string; path: string; type: "file" | "directory" }[] }>;
   readText(path: string): Promise<string>;
@@ -15,8 +25,10 @@ export type DramaSeason = { id: string; name: string; episodes: string[] };
 export type DramaEpisode = { id: string; seasonId: string; number: number; title: string; outline: string; scriptVersion: number; scriptPath?: string; draftPath?: string; formalVersionId?: string; characterIds?: string[]; status: DramaStatus; scenes: DramaScene[]; shots: DramaShot[]; videoSegments?: DramaVideoSegment[] };
 export type DramaScene = { id: string; number: number; order?: number; archived?: boolean; sourceScriptVersionId?: string; heading: string; time: string; location: string; interiorExterior?: "内景" | "外景"; dayPart?: "白天" | "夜晚" | "黄昏" | "清晨"; characters: string[]; charactersText: string; description: string; environment?: string; color?: string; layout?: string; prompt?: string; referenceAssetId?: string };
 export type DramaShotReference = { assetId: string; role: string; order: number };
-export type DramaShot = { id: string; number: string; order?: number; archived?: boolean; sceneId: string; characterIds?: string[]; startTime?: string; endTime?: string; description: string; action: string; expression: string; size: string; angle: string; composition?: string; movement: string; dialogue: string; sound: string; duration: number; imagePrompt?: string; videoPrompt?: string; referencePath: string; firstFrameAssetId?: string; lastFrameAssetId?: string; referenceAssetIds?: string[]; shotReferences?: DramaShotReference[]; aspectRatio?: string; productionStatus?: DramaProductionStatus; reviewStatus?: DramaStatus; status: DramaStatus };
-export type DramaVideoSegment = { id: string; name: string; shotIds: string[]; referenceAssetIds: string[] };
+export type DramaShot = { id: string; number: string; order?: number; archived?: boolean; sceneId: string; characterIds?: string[]; sourceScriptVersionId?: string; sourceScriptRef?: string; startTime?: string; endTime?: string; description: string; action: string; expression: string; size: string; angle: string; composition?: string; movement: string; dialogue: string; sound: string; duration: number; imagePrompt?: string; videoPrompt?: string; referencePath: string; firstFrameAssetId?: string; lastFrameAssetId?: string; referenceAssetIds?: string[]; shotReferences?: DramaShotReference[]; aspectRatio?: string; productionStatus?: DramaProductionStatus; reviewStatus?: DramaStatus; status: DramaStatus };
+export type DramaVideoPromptVersion = { id: string; version: number; prompt: string; createdAt: string };
+export type DramaVideoReference = { assetId: string; role: string; order: number };
+export type DramaVideoSegment = { id: string; name: string; shotIds: string[]; referenceAssetIds: string[]; referenceInputs?: DramaVideoReference[]; videoPrompt?: string; videoPromptVersions?: DramaVideoPromptVersion[]; duration?: number; aspectRatio?: string };
 export type DramaCharacterLook = { id: string; name: string; age?: string; appearance?: string; hairstyle?: string; outfit: string; visualFeatures?: string[]; prompt?: string; referencePath?: string; referenceAssetIds?: string[]; archived?: boolean; version: number };
 export type DramaCharacter = { id: string; archived?: boolean; name: string; description: string; appearance: string; age?: string; identity?: string; hairstyle?: string; outfit?: string; visualFeatures?: string[]; prompt?: string; referencePath: string; looks?: DramaCharacterLook[]; version: number };
 export type DramaAssetImageVersion = { id: string; filePath: string; sourceNodeId: string; role: string; reviewStatus: DramaStatus };
@@ -42,7 +54,7 @@ export type DramaScriptAnalysis = {
 export type DramaScriptVersion = { id: string; version: number; path: string; createdAt: string; status: DramaStatus; sourceName?: string; sourceFormat?: "txt" | "md"; sourceFingerprint?: string; analysis?: DramaScriptAnalysis };
 export type DramaScriptImportInput = { sourceName: string; sourceText: string; sourceFingerprint: string; analysis: DramaScriptAnalysis };
 export type DramaScriptImportResult = { deduplicated: boolean; scriptVersionId: string; characterIds: string[]; sceneIds: string[]; shotIds: string[] };
-export type DramaProject = { schemaVersion: 1; id: string; name: string; genre: string; style: string; storyOutline: string; targetEpisodes: number; targetDuration: number; createdAt: string; updatedAt: string; seasons: DramaSeason[]; episodes: DramaEpisode[]; characters: DramaCharacter[]; assets: DramaAsset[]; scriptVersions: Record<string, DramaScriptVersion[]> };
+export type DramaProject = { schemaVersion: 1; id: string; name: string; genre: string; style: string; storyOutline: string; targetEpisodes: number; targetDuration: number; createdAt: string; updatedAt: string; seasons: DramaSeason[]; episodes: DramaEpisode[]; characters: DramaCharacter[]; assets: DramaAsset[]; scriptVersions: Record<string, DramaScriptVersion[]>; reviewRecords?: DramaReviewRecord[] };
 export type DramaProjectEntry = { project: DramaProject; path: string; storage: "legacy" | "isolated" };
 
 const legacyManifestPath = ".toonflow/drama/project.json";
@@ -79,6 +91,7 @@ async function ensureDirectory(files: DramaWorkspaceFiles, path: string) {
 
 function normalizeDramaProject(project: DramaProject) {
   project.scriptVersions ??= {};
+  project.reviewRecords ??= [];
   for (const episode of project.episodes) {
     episode.scenes ??= [];
     episode.shots ??= [];
@@ -125,6 +138,7 @@ function cloneProject(project: DramaProject) {
 async function saveProjectSnapshot(files: DramaWorkspaceFiles, project: DramaProject, manifestPath: string) {
   const snapshot = cloneProject(project);
   snapshot.name = snapshot.name.trim();
+  await reconcileDramaReviewRecords(files, snapshot, manifestPath);
   validateProjectIdentity(snapshot, manifestPath);
   const stored = await files.readJson<DramaProject>(manifestPath);
   if (stored.id !== snapshot.id) throw new Error("项目稳定 ID 与磁盘记录不一致，已停止覆盖");
@@ -137,6 +151,370 @@ async function saveProjectSnapshot(files: DramaWorkspaceFiles, project: DramaPro
   projectRevisions.set(snapshot, nextRevision);
   projectRevisions.set(project, nextRevision);
   applyDramaProjectSnapshot(project, snapshot);
+}
+
+async function dramaFingerprint(value: unknown) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(value)));
+  return [...new Uint8Array(digest)].map(item => item.toString(16).padStart(2, "0")).join("");
+}
+
+function latestDramaReviewRecord(project: DramaProject, gate: DramaReviewGate, objectType: DramaReviewObjectType, objectId: string) {
+  return project.reviewRecords?.findLast(item => item.gate === gate && item.objectType === objectType && item.objectId === objectId);
+}
+
+async function getDramaReviewObjectSnapshot(files: DramaWorkspaceFiles, project: DramaProject, episodeId: string, gate: DramaReviewGate, objectType: DramaReviewObjectType, objectId: string) {
+  const episode = project.episodes.find(item => item.id === episodeId);
+  let value: unknown;
+  let version = "";
+  if (gate === "G1" && objectType === "scriptVersion") {
+    const script = project.scriptVersions[episodeId]?.find(item => item.id === objectId);
+    if (!script) throw new Error("G1目标剧本版本不存在");
+    value = { id: script.id, version: script.version, content: await files.readText(script.path) };
+    version = script.id;
+  } else if (gate === "G2" && objectType === "asset") {
+    const asset = project.assets.find(item => item.id === objectId);
+    if (!asset) throw new Error("G2目标资产不存在");
+    const character = asset.characterId ? project.characters.find(item => item.id === asset.characterId) : undefined;
+    const scene = asset.sceneId ? project.episodes.flatMap(item => item.scenes).find(item => item.id === asset.sceneId) : undefined;
+    const { reviewStatus: _reviewStatus, imageVersions: _imageVersions, ...reviewAsset } = asset;
+    value = { asset: { ...reviewAsset, imageVersions: asset.imageVersions?.map(({ reviewStatus: _versionReviewStatus, ...version }) => version) }, character, scene };
+    version = `${asset.version}:${asset.imageVersions?.at(-1)?.id ?? asset.referencePath}`;
+  } else if (gate === "G2" && objectType === "character") {
+    const character = project.characters.find(item => item.id === objectId && !item.archived);
+    if (!character) throw new Error("G2目标人物不存在或已归档");
+    value = character;
+    version = `${character.id}:${character.version}`;
+  } else if (gate === "G2" && objectType === "scene") {
+    const scene = episode?.scenes.find(item => item.id === objectId && !item.archived);
+    if (!scene) throw new Error("G2目标场景不存在或已归档");
+    value = scene;
+    version = scene.id;
+  } else if (gate === "G3" && objectType === "shot") {
+    const shot = episode?.shots.find(item => item.id === objectId && !item.archived);
+    if (!shot) throw new Error("G3目标分镜不存在或已归档");
+    const { reviewStatus: _reviewStatus, status: _status, productionStatus: _productionStatus, ...reviewShot } = shot;
+    value = reviewShot;
+    version = shot.id;
+  } else if (gate === "G4" && objectType === "videoSegment") {
+    const segment = episode?.videoSegments?.find(item => item.id === objectId);
+    if (!segment) throw new Error("G4目标视频片段不存在");
+    value = segment;
+    version = `${segment.id}:${segment.videoPromptVersions?.at(-1)?.id ?? "0"}`;
+  } else throw new Error(`审核关卡 ${gate} 不支持对象类型 ${objectType}`);
+  const fingerprint = await dramaFingerprint(value);
+  return { version: `${version}:${fingerprint.slice(0, 16)}`, fingerprint };
+}
+
+async function getDramaReviewDependencies(files: DramaWorkspaceFiles, project: DramaProject, episodeId: string, gate: DramaReviewGate, objectType: DramaReviewObjectType, objectId: string): Promise<DramaReviewDependency[]> {
+  const episode = project.episodes.find(item => item.id === episodeId);
+  const dependencies: DramaReviewDependency[] = [];
+  const seen = new Set<string>();
+  const add = async (dependencyGate: DramaReviewGate, dependencyType: DramaReviewObjectType, dependencyId: string) => {
+    const key = `${dependencyGate}:${dependencyType}:${dependencyId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const snapshot = await getDramaReviewObjectSnapshot(files, project, episodeId, dependencyGate, dependencyType, dependencyId);
+    dependencies.push({ gate: dependencyGate, objectType: dependencyType, objectId: dependencyId, ...snapshot });
+  };
+  if (gate === "G2" && objectType === "asset") {
+    const asset = project.assets.find(item => item.id === objectId);
+    if (asset?.characterId) await add("G2", "character", asset.characterId);
+    if (asset?.sceneId && episode?.scenes.some(item => item.id === asset.sceneId)) await add("G2", "scene", asset.sceneId);
+  }
+  if (gate === "G3" && objectType === "shot") {
+    const shot = episode?.shots.find(item => item.id === objectId);
+    const scene = episode?.scenes.find(item => item.id === shot?.sceneId);
+    const formalVersionId = episode?.formalVersionId;
+    if (shot?.sourceScriptRef && formalVersionId) {
+      const version = project.scriptVersions[episodeId]?.find(item => item.id === formalVersionId);
+      const content = version ? await files.readText(version.path) : "";
+      dependencies.push({
+        gate: "G1", objectType: "scriptCue", objectId: shot.id, version: formalVersionId,
+        fingerprint: content.includes(shot.sourceScriptRef) ? await dramaFingerprint(shot.sourceScriptRef) : "missing", cue: shot.sourceScriptRef,
+      });
+    } else if (formalVersionId) await add("G1", "scriptVersion", formalVersionId);
+    if (shot?.sceneId) await add("G2", "scene", shot.sceneId);
+    for (const characterId of shot?.characterIds ?? []) await add("G2", "character", characterId);
+    const assetIds = new Set([
+      ...(shot?.referenceAssetIds ?? []), shot?.firstFrameAssetId, shot?.lastFrameAssetId, scene?.referenceAssetId,
+      ...project.assets.filter(item => item.characterId && shot?.characterIds?.includes(item.characterId)).map(item => item.id),
+      ...project.assets.filter(item => item.sceneId === shot?.sceneId).map(item => item.id),
+    ].filter((id): id is string => !!id));
+    for (const assetId of assetIds) {
+      if (project.characters.some(item => item.id === assetId)) await add("G2", "character", assetId);
+      else if (project.assets.some(item => item.id === assetId)) await add("G2", "asset", assetId);
+    }
+  }
+  if (gate === "G4" && objectType === "videoSegment") {
+    const segment = episode?.videoSegments?.find(item => item.id === objectId);
+    for (const shotId of segment?.shotIds ?? []) {
+      await add("G3", "shot", shotId);
+      for (const dependency of await getDramaReviewDependencies(files, project, episodeId, "G3", "shot", shotId)) {
+        const key = `${dependency.gate}:${dependency.objectType}:${dependency.objectId}`;
+        if (!seen.has(key)) { seen.add(key); dependencies.push(dependency); }
+      }
+    }
+    for (const assetId of segment?.referenceAssetIds ?? []) await add("G2", "asset", assetId);
+  }
+  return dependencies.sort((left, right) => `${left.gate}:${left.objectType}:${left.objectId}`.localeCompare(`${right.gate}:${right.objectType}:${right.objectId}`));
+}
+
+function dependenciesMatch(left: DramaReviewDependency[], right: DramaReviewDependency[]) {
+  const key = (item: DramaReviewDependency) => `${item.gate}:${item.objectType}:${item.objectId}:${item.fingerprint}`;
+  return left.map(key).sort().join("\n") === right.map(key).sort().join("\n");
+}
+
+async function isDramaReviewRecordCurrent(files: DramaWorkspaceFiles, project: DramaProject, record: DramaReviewRecord) {
+  try {
+    const current = await getDramaReviewObjectSnapshot(files, project, record.episodeId, record.gate, record.objectType, record.objectId);
+    const dependencies = await getDramaReviewDependencies(files, project, record.episodeId, record.gate, record.objectType, record.objectId);
+    return current.fingerprint === record.fingerprint && dependenciesMatch(dependencies, record.upstreamDependencies);
+  } catch { return false; }
+}
+
+async function reconcileDramaReviewRecords(files: DramaWorkspaceFiles, project: DramaProject, manifestPath: string) {
+  project.reviewRecords ??= [];
+  const latest = new Map<string, DramaReviewRecord>();
+  for (const record of project.reviewRecords) latest.set(`${record.gate}:${record.objectType}:${record.objectId}`, record);
+  for (const record of latest.values()) {
+    if (!["已通过", "待审核", "已退回"].includes(record.status)) continue;
+    if (await isDramaReviewRecordCurrent(files, project, record)) continue;
+    let currentObjectVersion = "";
+    let currentFingerprint = "";
+    let upstreamDependencies = record.upstreamDependencies;
+    try {
+      const current = await getDramaReviewObjectSnapshot(files, project, record.episodeId, record.gate, record.objectType, record.objectId);
+      currentObjectVersion = current.version;
+      currentFingerprint = current.fingerprint;
+      upstreamDependencies = await getDramaReviewDependencies(files, project, record.episodeId, record.gate, record.objectType, record.objectId);
+    } catch {}
+    const status = record.status === "已退回" ? "修改中" : "已过期";
+    project.reviewRecords.push({
+      id: crypto.randomUUID(), requestId: `system:${record.id}:${currentFingerprint || currentObjectVersion}`,
+      projectId: project.id, episodeId: record.episodeId, gate: record.gate, objectType: record.objectType, objectId: record.objectId,
+      objectVersion: record.objectVersion, fingerprint: record.fingerprint, currentObjectVersion, currentFingerprint,
+      invalidatedBy: record.id, status, opinion: status === "已过期" ? "审核对象或其上游依赖版本发生变化，需要重新审核" : record.opinion,
+      actor: "system", createdAt: new Date().toISOString(), upstreamDependencies,
+    });
+  }
+}
+
+async function getCurrentDramaReviewItem(files: DramaWorkspaceFiles, project: DramaProject, gate: DramaReviewGate, objectType: DramaReviewObjectType, objectId: string, label: string) {
+  const latest = latestDramaReviewRecord(project, gate, objectType, objectId);
+  if (!latest) return { gate, objectType, objectId, label, status: "创作中" as const, opinion: "", recordId: undefined };
+  const current = await getDramaReviewObjectSnapshot(files, project, latest.episodeId, gate, objectType, objectId).catch(() => undefined);
+  const dependencies = await getDramaReviewDependencies(files, project, latest.episodeId, gate, objectType, objectId).catch(() => []);
+  const changed = !current || current.fingerprint !== latest.fingerprint || !dependenciesMatch(dependencies, latest.upstreamDependencies);
+  const status: DramaReviewStatus = changed
+    ? latest.status === "已退回" || latest.status === "修改中" ? "修改中" : "已过期"
+    : latest.status;
+  return {
+    gate, objectType, objectId, label, status, opinion: latest.opinion, recordId: latest.id,
+    objectVersion: latest.objectVersion, currentObjectVersion: current?.version ?? latest.currentObjectVersion,
+    fingerprint: latest.fingerprint, currentFingerprint: current?.fingerprint ?? latest.currentFingerprint,
+    upstreamDependencies: latest.upstreamDependencies,
+  };
+}
+
+function getDramaReviewTargets(project: DramaProject, episodeId: string, gate: DramaReviewGate) {
+  const episode = project.episodes.find(item => item.id === episodeId);
+  if (!episode) throw new Error("目标分集不存在");
+  if (gate === "G1") {
+    const latest = project.scriptVersions[episodeId]?.slice().sort((left, right) => right.version - left.version)[0];
+    return latest ? [{ objectType: "scriptVersion" as const, objectId: latest.id, label: `剧本 V${String(latest.version).padStart(3, "0")}` }] : [];
+  }
+  if (gate === "G2") return [
+    ...project.characters.filter(item => !item.archived).map(item => ({ objectType: "character" as const, objectId: item.id, label: `人物 · ${item.name}` })),
+    ...episode.scenes.filter(item => !item.archived).map(item => ({ objectType: "scene" as const, objectId: item.id, label: `场景 · ${item.heading || item.location}` })),
+    ...project.assets.filter(item => !item.episodeId || item.episodeId === episodeId).map(item => ({ objectType: "asset" as const, objectId: item.id, label: `资产 · ${item.name}` })),
+  ];
+  if (gate === "G3") return episode.shots.filter(item => !item.archived).map(item => ({ objectType: "shot" as const, objectId: item.id, label: `镜头 ${item.number} · ${item.description || item.action}` }));
+  return (episode.videoSegments ?? []).map(item => ({ objectType: "videoSegment" as const, objectId: item.id, label: `视频片段 · ${item.name}` }));
+}
+
+async function getCurrentDramaReviewRecord(files: DramaWorkspaceFiles, project: DramaProject, episodeId: string, gate: DramaReviewGate, objectType: DramaReviewObjectType, objectId: string) {
+  const record = latestDramaReviewRecord(project, gate, objectType, objectId);
+  if (!record || record.episodeId !== episodeId || record.status !== "已通过" || !await isDramaReviewRecordCurrent(files, project, record)) return undefined;
+  return record;
+}
+
+async function requireDramaReviewApproval(files: DramaWorkspaceFiles, project: DramaProject, episodeId: string, gate: DramaReviewGate, objectType: DramaReviewObjectType, objectId: string) {
+  const record = await getCurrentDramaReviewRecord(files, project, episodeId, gate, objectType, objectId);
+  if (!record) throw new Error(`${gate}前置审核未通过或已过期：${objectType} ${objectId}`);
+  return record;
+}
+
+async function requireCurrentG1Approval(files: DramaWorkspaceFiles, project: DramaProject, episodeId: string) {
+  const episode = project.episodes.find(item => item.id === episodeId);
+  const latest = project.scriptVersions[episodeId]?.slice().sort((left, right) => right.version - left.version)[0];
+  if (!episode || !latest || episode.formalVersionId !== latest.id) throw new Error("G1剧本审核尚未通过：当前最新剧本版本不是已确认正式版本");
+  return requireDramaReviewApproval(files, project, episodeId, "G1", "scriptVersion", latest.id);
+}
+
+async function validateDramaReviewSubmission(files: DramaWorkspaceFiles, project: DramaProject, episodeId: string, gate: DramaReviewGate, objectType: DramaReviewObjectType, objectId: string) {
+  await getDramaReviewObjectSnapshot(files, project, episodeId, gate, objectType, objectId);
+  if (gate === "G1") {
+    const latest = project.scriptVersions[episodeId]?.slice().sort((left, right) => right.version - left.version)[0];
+    if (latest?.id !== objectId) throw new Error("G1只能提交当前最新的候选剧本版本");
+    return;
+  }
+  await requireCurrentG1Approval(files, project, episodeId);
+  if (gate === "G3" && objectType === "shot") {
+    const episode = project.episodes.find(item => item.id === episodeId)!;
+    const shot = episode.shots.find(item => item.id === objectId)!;
+    const scene = episode.scenes.find(item => item.id === shot.sceneId);
+    const assetIds = new Set([
+      ...(shot.referenceAssetIds ?? []), shot.firstFrameAssetId, shot.lastFrameAssetId, scene?.referenceAssetId,
+      ...project.assets.filter(item => item.characterId && shot.characterIds?.includes(item.characterId)).map(item => item.id),
+      ...project.assets.filter(item => item.sceneId === shot.sceneId).map(item => item.id),
+    ].filter((id): id is string => !!id));
+    if (scene) await requireDramaReviewApproval(files, project, episodeId, "G2", "scene", scene.id);
+    for (const characterId of shot.characterIds ?? []) await requireDramaReviewApproval(files, project, episodeId, "G2", "character", characterId);
+    for (const assetId of assetIds) {
+      if (project.characters.some(item => item.id === assetId)) await requireDramaReviewApproval(files, project, episodeId, "G2", "character", assetId);
+      else if (project.assets.some(item => item.id === assetId)) await requireDramaReviewApproval(files, project, episodeId, "G2", "asset", assetId);
+    }
+  }
+  if (gate === "G4" && objectType === "videoSegment") {
+    const segment = project.episodes.find(item => item.id === episodeId)?.videoSegments?.find(item => item.id === objectId)!;
+    if (!segment.videoPrompt?.trim()) throw new Error("G4视频提示词不能为空");
+    if (!segment.shotIds.length) throw new Error("G4视频片段至少要关联一个正式导演镜头");
+    for (const shotId of segment.shotIds) await requireDramaReviewApproval(files, project, episodeId, "G3", "shot", shotId);
+    for (const assetId of segment.referenceAssetIds) await requireDramaReviewApproval(files, project, episodeId, "G2", "asset", assetId);
+    if (segment.referenceAssetIds.length && segment.referenceInputs?.length !== segment.referenceAssetIds.length) {
+      throw new Error("G4每张参考图都必须填写用途与输入顺序");
+    }
+    if (segment.referenceInputs?.length) {
+      const orders = segment.referenceInputs.map(item => item.order);
+      if (orders.some((order, index) => order !== index + 1) || segment.referenceInputs.some((item, index) => item.assetId !== segment.referenceAssetIds[index])) {
+        throw new Error("G4参考图用途或输入顺序与实际资产列表不一致");
+      }
+    }
+  }
+}
+
+export async function submitDramaReview(files: DramaWorkspaceFiles, project: DramaProject, input: { episodeId: string; gate: DramaReviewGate; objectType: DramaReviewObjectType; objectId: string; requestId: string }, manifestPath = legacyManifestPath) {
+  const duplicate = project.reviewRecords?.find(item => item.requestId === input.requestId);
+  if (duplicate) {
+    if (duplicate.episodeId !== input.episodeId || duplicate.gate !== input.gate || duplicate.objectType !== input.objectType || duplicate.objectId !== input.objectId) throw new Error("审核 requestId 已用于其他对象");
+    return { record: duplicate, deduplicated: true };
+  }
+  if (!/^[a-f0-9-]{36}$/i.test(input.requestId)) throw new Error("审核 requestId 必须是 UUID");
+  await validateDramaReviewSubmission(files, project, input.episodeId, input.gate, input.objectType, input.objectId);
+  const current = await getDramaReviewObjectSnapshot(files, project, input.episodeId, input.gate, input.objectType, input.objectId);
+  const dependencies = await getDramaReviewDependencies(files, project, input.episodeId, input.gate, input.objectType, input.objectId);
+  const record: DramaReviewRecord = {
+    id: crypto.randomUUID(), requestId: input.requestId, projectId: project.id, episodeId: input.episodeId,
+    gate: input.gate, objectType: input.objectType, objectId: input.objectId, objectVersion: current.version,
+    fingerprint: current.fingerprint, status: "待审核", opinion: "", actor: "codex", createdAt: new Date().toISOString(),
+    submittedAt: new Date().toISOString(), upstreamDependencies: dependencies,
+  };
+  const snapshot = cloneProject(project);
+  snapshot.reviewRecords ??= [];
+  snapshot.reviewRecords.push(record);
+  await saveProjectSnapshot(files, snapshot, manifestPath);
+  applyDramaProjectSnapshot(project, snapshot);
+  return { record, deduplicated: false };
+}
+
+export async function decideDramaReview(files: DramaWorkspaceFiles, project: DramaProject, input: { episodeId: string; gate: DramaReviewGate; objectType: DramaReviewObjectType; objectId: string; decision: "通过" | "退回"; opinion: string }, manifestPath = legacyManifestPath) {
+  const latest = latestDramaReviewRecord(project, input.gate, input.objectType, input.objectId);
+  const submission = latest?.status === "待审核" ? latest : project.reviewRecords?.findLast(item => item.gate === input.gate
+    && item.objectType === input.objectType && item.objectId === input.objectId && item.episodeId === input.episodeId && item.status === "待审核");
+  const requestId = submission ? `creator:${submission.id}:${input.decision}` : "";
+  const duplicate = project.reviewRecords?.find(item => item.requestId === requestId);
+  if (duplicate && latest?.status === duplicate.status && await isDramaReviewRecordCurrent(files, project, latest)) {
+    return { record: duplicate, deduplicated: true, verified: true };
+  }
+  if (!latest || latest.episodeId !== input.episodeId || latest.status !== "待审核") throw new Error("当前审核对象不在待审核状态");
+  if (input.decision === "退回" && !input.opinion.trim()) throw new Error("退回时必须填写修改意见");
+  if (!await isDramaReviewRecordCurrent(files, project, latest)) throw new Error("待审核版本或其上游依赖已经变化，请重新提交审核");
+  if (input.gate === "G1" && input.decision === "通过") {
+    const newest = project.scriptVersions[input.episodeId]?.slice().sort((left, right) => right.version - left.version)[0];
+    if (newest?.id !== input.objectId) throw new Error("G1候选版本已变化，不能批准过期版本");
+  }
+  const snapshot = cloneProject(project);
+  const record: DramaReviewRecord = {
+    ...latest, id: crypto.randomUUID(), requestId: `creator:${latest.id}:${input.decision}`,
+    status: input.decision === "通过" ? "已通过" : "已退回", opinion: input.opinion.trim(), actor: "creator",
+    createdAt: new Date().toISOString(), reviewedAt: new Date().toISOString(),
+  };
+  if (input.gate === "G1" && input.decision === "通过") {
+    const episode = snapshot.episodes.find(item => item.id === input.episodeId)!;
+    const former = snapshot.scriptVersions[input.episodeId]?.find(item => item.id === episode.formalVersionId);
+    if (former && former.id !== input.objectId) former.status = "已归档";
+    const version = snapshot.scriptVersions[input.episodeId]?.find(item => item.id === input.objectId)!;
+    version.status = "已确认";
+    episode.formalVersionId = version.id;
+    episode.status = "已确认";
+  }
+  if (input.gate === "G2" && input.objectType === "asset") {
+    const asset = snapshot.assets.find(item => item.id === input.objectId)!;
+    asset.reviewStatus = input.decision === "通过" ? "已确认" : "待审核";
+    const latestImageVersion = asset.imageVersions?.at(-1);
+    if (latestImageVersion) latestImageVersion.reviewStatus = asset.reviewStatus;
+  }
+  if (input.gate === "G3" && input.objectType === "shot") {
+    const shot = snapshot.episodes.find(item => item.id === input.episodeId)?.shots.find(item => item.id === input.objectId)!;
+    shot.reviewStatus = input.decision === "通过" ? "已确认" : "待审核";
+    shot.status = shot.reviewStatus;
+  }
+  snapshot.reviewRecords ??= [];
+  snapshot.reviewRecords.push(record);
+  await saveProjectSnapshot(files, snapshot, manifestPath);
+  applyDramaProjectSnapshot(project, snapshot);
+  return { record, verified: latestDramaReviewRecord(project, input.gate, input.objectType, input.objectId)?.id === record.id };
+}
+
+export async function getDramaReviewStatus(files: DramaWorkspaceFiles, project: DramaProject, episodeId: string) {
+  const gates = await Promise.all((["G1", "G2", "G3", "G4"] as const).map(async gate => {
+    const items = await Promise.all(getDramaReviewTargets(project, episodeId, gate).map(target =>
+      getCurrentDramaReviewItem(files, project, gate, target.objectType, target.objectId, target.label)));
+    const statuses = items.map(item => item.status);
+    const status: DramaReviewStatus = !items.length ? "未开始"
+      : statuses.every(item => item === "已通过") ? "已通过"
+        : statuses.includes("待审核") ? "待审核"
+          : statuses.includes("已退回") ? "已退回"
+            : statuses.includes("已过期") ? "已过期"
+              : statuses.includes("修改中") ? "修改中" : "创作中";
+    return { gate, status, pendingCount: statuses.filter(item => item === "待审核").length, approvedCount: statuses.filter(item => item === "已通过").length,
+      returnedCount: statuses.filter(item => item === "已退回").length, staleCount: statuses.filter(item => item === "已过期").length, items };
+  }));
+  return { projectId: project.id, episodeId, gates, records: (project.reviewRecords ?? []).filter(item => item.episodeId === episodeId) };
+}
+
+export async function getDramaNextActions(files: DramaWorkspaceFiles, project: DramaProject, episodeId: string) {
+  const review = await getDramaReviewStatus(files, project, episodeId);
+  const episode = project.episodes.find(item => item.id === episodeId);
+  if (!episode) throw new Error("目标分集不存在");
+  const g1Approved = await requireCurrentG1Approval(files, project, episodeId).then(() => true, () => false);
+  const g3Items = review.gates[2]!.items;
+  const g4Items = review.gates[3]!.items;
+  const g3Ready = g1Approved && g3Items.length > 0 && g3Items.every(item => item.status === "已通过");
+  const g4Ready = g3Ready && g4Items.length > 0 && g4Items.every(item => item.status === "已通过");
+  const actionableObjects: { gate: DramaReviewGate; objectType: DramaReviewObjectType; objectId: string; label: string }[] = [];
+  const blockedObjects: { gate: DramaReviewGate; objectType: DramaReviewObjectType; objectId: string; label: string; blocker: string }[] = [];
+  for (const gate of review.gates) {
+    for (const target of getDramaReviewTargets(project, episodeId, gate.gate)) {
+      const current = await getCurrentDramaReviewItem(files, project, gate.gate, target.objectType, target.objectId, target.label);
+      if (current.status === "待审核" || current.status === "已通过") continue;
+      try {
+        await validateDramaReviewSubmission(files, project, episodeId, gate.gate, target.objectType, target.objectId);
+        actionableObjects.push({ gate: gate.gate, ...target });
+      } catch (error) {
+        blockedObjects.push({ gate: gate.gate, ...target, blocker: error instanceof Error ? error.message : String(error) });
+      }
+    }
+  }
+  const nextAllowedGate = !g1Approved ? "G1" : review.gates[1]!.status !== "已通过" ? "G2" : !g3Ready ? "G3" : !g4Ready ? "G4" : undefined;
+  return {
+    projectId: project.id, episodeId, nextAllowedGate, actionableObjects, blockedObjects,
+    gates: review.gates.map(item => ({ gate: item.gate, status: item.status, pendingCount: item.pendingCount, approvedCount: item.approvedCount,
+      allowed: actionableObjects.some(action => action.gate === item.gate),
+      blocker: blockedObjects.find(action => action.gate === item.gate)?.blocker
+        ?? (item.pendingCount ? "等待创作者审核" : undefined) })),
+    mediaGenerationAuthorized: false, mediaGenerationBlocker: "审核通过不等于收费生成授权；仍需单独确认生成批次。",
+  };
 }
 
 export async function readEpisodeScript(files: DramaWorkspaceFiles, project: DramaProject, episodeId: string, manifestPath = legacyManifestPath) {
@@ -424,6 +802,9 @@ export async function updateScriptReview(files: DramaWorkspaceFiles, project: Dr
   const version = snapshot.scriptVersions[episodeId]?.find(item => item.id === versionId);
   if (!episode || !version) throw new Error("目标剧本版本不存在");
   if (status === "已确认") {
+    const latest = snapshot.scriptVersions[episodeId]?.slice().sort((left, right) => right.version - left.version)[0];
+    if (latest?.id !== versionId) throw new Error("只能确认当前最新剧本版本");
+    await requireDramaReviewApproval(files, snapshot, episodeId, "G1", "scriptVersion", versionId);
     const former = snapshot.scriptVersions[episodeId]?.find(item => item.id === episode.formalVersionId);
     if (former && former.id !== versionId) former.status = "已归档";
     episode.formalVersionId = versionId;
@@ -452,6 +833,7 @@ export async function createDramaProject(files: DramaWorkspaceFiles, input: Pick
     characters: [],
     assets: [],
     scriptVersions: {},
+    reviewRecords: [],
   };
   await ensureDirectory(files, `${dataPath}/projects/${project.id}/scripts`);
   const path = `${dataPath}/projects/${project.id}/project.json`;
@@ -592,14 +974,16 @@ export async function createVideoSegment(files: DramaWorkspaceFiles, project: Dr
     throw new Error("视频片段 ID 已存在且名称不同；请先查询后再修改");
   }
   if (snapshot.episodes.some(item => item.id !== episodeId && item.videoSegments?.some(segment => segment.id === input.id))) throw new Error("视频片段 ID 已被项目中的其他分集使用");
-  const segment: DramaVideoSegment = { id: input.id ?? crypto.randomUUID(), name, shotIds: [], referenceAssetIds: [] };
+  const segment: DramaVideoSegment = { id: input.id ?? crypto.randomUUID(), name, shotIds: [], referenceAssetIds: [], videoPromptVersions: [] };
   episode.videoSegments.push(segment);
   await saveProjectSnapshot(files, snapshot, manifestPath);
   applyDramaProjectSnapshot(project, snapshot);
   return segment;
 }
 
-export async function updateVideoSegment(files: DramaWorkspaceFiles, project: DramaProject, episodeId: string, segmentId: string, patch: { name?: string }, manifestPath: string) {
+export async function updateVideoSegment(files: DramaWorkspaceFiles, project: DramaProject, episodeId: string, segmentId: string, patch: {
+  name?: string; shotIds?: string[]; referenceAssetIds?: string[]; referenceInputs?: DramaVideoReference[]; videoPrompt?: string; duration?: number; aspectRatio?: string;
+}, manifestPath: string) {
   const name = patch.name?.trim();
   if (patch.name !== undefined && (!name || name.length > 500)) throw new Error("视频片段名称必须为 1 至 500 个字符");
   const snapshot = cloneProject(project);
@@ -608,6 +992,44 @@ export async function updateVideoSegment(files: DramaWorkspaceFiles, project: Dr
   if (!segment) throw new Error("目标视频片段不存在或不属于指定分集");
   if (name && episode?.videoSegments?.some(item => item.id !== segmentId && item.name.trim().toLocaleLowerCase() === name.toLocaleLowerCase())) throw new Error("当前分集中已存在同名视频片段");
   if (name) segment.name = name;
+  if (patch.shotIds) {
+    if (new Set(patch.shotIds).size !== patch.shotIds.length || patch.shotIds.some(id => !episode!.shots.some(shot => shot.id === id && !shot.archived))) throw new Error("视频片段必须引用当前剧集中的有效导演镜头，且不得重复");
+    segment.shotIds = patch.shotIds;
+  }
+  if (patch.referenceInputs) {
+    const orders = patch.referenceInputs.map(item => item.order);
+    const inputAssetIds = patch.referenceInputs.map(item => item.assetId);
+    if (orders.some((order, index) => order !== index + 1) || new Set(inputAssetIds).size !== inputAssetIds.length
+      || patch.referenceInputs.some(item => !item.role.trim() || !project.assets.some(asset => asset.id === item.assetId && asset.kind === "image"))) {
+      throw new Error("视频片段参考用途或输入顺序无效");
+    }
+    segment.referenceInputs = patch.referenceInputs.map(item => ({ ...item }));
+    segment.referenceAssetIds = inputAssetIds;
+  }
+  if (patch.referenceAssetIds) {
+    if (new Set(patch.referenceAssetIds).size !== patch.referenceAssetIds.length || patch.referenceAssetIds.some(id => !project.assets.some(asset => asset.id === id && asset.kind === "image"))) throw new Error("视频片段参考图必须使用当前项目中不重复的图片资产");
+    if (patch.referenceInputs && patch.referenceAssetIds.some((id, index) => id !== patch.referenceInputs![index]?.assetId)) throw new Error("参考图列表与用途/顺序清单不一致");
+    segment.referenceAssetIds = patch.referenceAssetIds;
+    if (!patch.referenceInputs) segment.referenceInputs = undefined;
+  }
+  if (patch.videoPrompt !== undefined) {
+    const prompt = patch.videoPrompt.trim();
+    if (!prompt) throw new Error("视频提示词不能为空");
+    if (prompt !== segment.videoPrompt) {
+      segment.videoPrompt ??= "";
+      segment.videoPromptVersions ??= [];
+      segment.videoPromptVersions.push({ id: crypto.randomUUID(), version: segment.videoPromptVersions.length + 1, prompt, createdAt: new Date().toISOString() });
+      segment.videoPrompt = prompt;
+    }
+  }
+  if (patch.duration !== undefined) {
+    if (!Number.isFinite(patch.duration) || patch.duration <= 0 || patch.duration > 3600) throw new Error("视频片段时长必须在 0 至 3600 秒之间");
+    segment.duration = patch.duration;
+  }
+  if (patch.aspectRatio !== undefined) {
+    if (!/^\d+(?:\.\d+)?:\d+(?:\.\d+)?$/.test(patch.aspectRatio)) throw new Error("视频片段画幅格式无效");
+    segment.aspectRatio = patch.aspectRatio;
+  }
   await saveProjectSnapshot(files, snapshot, manifestPath);
   applyDramaProjectSnapshot(project, snapshot);
   return segment;
@@ -716,6 +1138,7 @@ export async function createShot(files: DramaWorkspaceFiles, project: DramaProje
   if (!episode) throw new Error("目标分集不存在");
   if (input.id && snapshot.episodes.some(item => item.id !== episodeId && item.shots.some(shot => shot.id === input.id))) throw new Error("shotId 已被项目中的其他分集使用");
   if (input.sceneId && !episode.scenes.some(item => item.id === input.sceneId && !item.archived)) throw new Error("镜头必须关联此分集内未归档的场景");
+  if (input.sourceScriptVersionId && !snapshot.scriptVersions[episodeId]?.some(item => item.id === input.sourceScriptVersionId)) throw new Error("镜头剧本依赖必须使用此分集中的稳定剧本版本 ID");
   const existing = episode.shots.find(item => item.id === input.id || (input.number && item.number.toLocaleLowerCase() === input.number.toLocaleLowerCase())
     || (!input.id && !input.number && input.sceneId && input.startTime && input.endTime && item.sceneId === input.sceneId && item.startTime === input.startTime && item.endTime === input.endTime));
   if (existing) {
@@ -781,13 +1204,21 @@ export async function updateShot(files: DramaWorkspaceFiles, project: DramaProje
   const shot = episode?.shots.find(item => item.id === shotId);
   if (!episode || !shot) throw new Error("目标镜头不存在或不属于指定分集");
   if (patch.sceneId !== undefined && !episode.scenes.some(item => item.id === patch.sceneId && !item.archived)) throw new Error("镜头必须关联此分集内未归档的场景");
+  if (patch.sourceScriptVersionId && !snapshot.scriptVersions[episodeId]?.some(item => item.id === patch.sourceScriptVersionId)) throw new Error("镜头剧本依赖必须使用此分集中的稳定剧本版本 ID");
   if (patch.number !== undefined && episode.shots.some(item => item.id !== shotId && item.number.toLocaleLowerCase() === patch.number!.toLocaleLowerCase())) throw new Error(`镜号 ${patch.number} 已在此分集中使用`);
   if (patch.characterIds && patch.characterIds.some(id => !project.characters.some(character => character.id === id && !character.archived))) throw new Error("镜头人物关联必须使用此项目中未归档人物的稳定 ID");
   const startTime = patch.startTime ?? shot.startTime;
   const endTime = patch.endTime ?? shot.endTime;
   if ((startTime && !endTime) || (!startTime && endTime)) throw new Error("镜头开始和结束时间码必须同时提供");
   if (patch.duration !== undefined && (!Number.isFinite(patch.duration) || patch.duration <= 0)) throw new Error("镜头时长必须是正数");
+  const reviewContentChanged = Object.entries(patch).some(([key, value]) => !["status", "reviewStatus", "productionStatus"].includes(key)
+    && JSON.stringify((shot as unknown as Record<string, unknown>)[key]) !== JSON.stringify(value));
+  const hadApprovedReview = latestDramaReviewRecord(snapshot, "G3", "shot", shotId)?.status === "已通过";
   Object.assign(shot, patch);
+  if (reviewContentChanged && hadApprovedReview && patch.status === undefined && patch.reviewStatus === undefined) {
+    shot.status = "草稿";
+    shot.reviewStatus = "草稿";
+  }
   if (patch.shotReferences) shot.referenceAssetIds = patch.shotReferences.slice().sort((a, b) => a.order - b.order).map(item => item.assetId);
   else if (patch.referenceAssetIds && shot.shotReferences) shot.shotReferences = shot.shotReferences.filter(item => patch.referenceAssetIds!.includes(item.assetId));
   validateShotAssetLinks(project, shot);
@@ -843,6 +1274,8 @@ export async function updateDramaAsset(files: DramaWorkspaceFiles, project: Dram
   const snapshot = cloneProject(project);
   const asset = snapshot.assets.find(item => item.id === assetId);
   if (!asset || (asset.projectId && asset.projectId !== project.id)) throw new Error("目标资产不存在或不属于指定项目");
+  const hasApprovedReview = snapshot.reviewRecords?.some(item => item.gate === "G2" && item.objectType === "asset" && item.objectId === assetId && item.status === "已通过");
+  if (hasApprovedReview && patch.referencePath !== undefined && patch.referencePath !== asset.referencePath) throw new Error("G2通过的图片版本已锁定；请追加图片版本，不得覆盖原引用");
   if (asset.generatedBy && patch.referencePath !== undefined && patch.referencePath !== asset.referencePath) throw new Error("不能通过资产管理接口替换已生成图片的文件路径");
   const name = patch.name?.trim();
   if (patch.name !== undefined && !name) throw new Error("资产名称不能为空");
@@ -853,10 +1286,42 @@ export async function updateDramaAsset(files: DramaWorkspaceFiles, project: Dram
   Object.assign(asset, patch, name ? { name } : {}, { projectId: project.id });
   if (!changed) return asset;
   asset.version += 1;
+  if (hasApprovedReview && patch.reviewStatus === undefined) asset.reviewStatus = "草稿";
   validateDramaAssetLinks(snapshot, asset);
   await saveProjectSnapshot(files, snapshot, manifestPath);
   applyDramaProjectSnapshot(project, snapshot);
   return asset;
+}
+
+export async function createDramaAssetImageVersion(files: DramaWorkspaceFiles, project: DramaProject, assetId: string, input: { id?: string; filePath: string; sourceNodeId: string; role: string }, manifestPath = legacyManifestPath) {
+  const snapshot = cloneProject(project);
+  const asset = snapshot.assets.find(item => item.id === assetId && item.kind === "image");
+  if (!asset) throw new Error("目标图片资产不存在");
+  const filePath = input.filePath.trim();
+  const role = input.role.trim();
+  if (!filePath || !input.sourceNodeId.trim() || !role) throw new Error("图片版本必须有文件路径、来源节点和用途");
+  asset.imageVersions ??= [];
+  if (!asset.imageVersions.length && asset.referencePath) {
+    if (!asset.sourceNodeId) throw new Error("旧图片资产缺少来源节点，无法安全保留原版本");
+    asset.imageVersions.push({ id: crypto.randomUUID(), filePath: asset.referencePath, sourceNodeId: asset.sourceNodeId, role: asset.role || "既有图片", reviewStatus: asset.reviewStatus ?? "草稿" });
+  }
+  const existing = asset.imageVersions.find(item => item.id === input.id || item.filePath === filePath);
+  if (existing) {
+    if (input.id && existing.id !== input.id) throw new Error("相同图片路径已属于其他稳定版本 ID");
+    if (existing.filePath === filePath && existing.sourceNodeId === input.sourceNodeId && existing.role === role) return { version: existing, deduplicated: true };
+    throw new Error("图片版本 ID 或路径已存在且内容不同");
+  }
+  const version = { id: input.id ?? crypto.randomUUID(), filePath, sourceNodeId: input.sourceNodeId, role, reviewStatus: "草稿" as const };
+  asset.imageVersions.push(version);
+  asset.referencePath = filePath;
+  asset.sourceNodeId = input.sourceNodeId;
+  asset.role = role;
+  asset.reviewStatus = "草稿";
+  asset.version += 1;
+  validateDramaAssetLinks(snapshot, asset);
+  await saveProjectSnapshot(files, snapshot, manifestPath);
+  applyDramaProjectSnapshot(project, snapshot);
+  return { version, deduplicated: false };
 }
 
 function validateDramaAssetLinks(project: DramaProject, asset: DramaAsset) {
@@ -970,14 +1435,12 @@ export async function confirmDramaScriptImport(files: DramaWorkspaceFiles, proje
     version: Math.max(targetEpisode.scriptVersion, ...versions.map(item => item.version), 0) + 1,
     path: sourcePath,
     createdAt: new Date().toISOString(),
-    status: "已确认",
+    status: "草稿",
     sourceName: input.sourceName,
     sourceFormat,
     sourceFingerprint: input.sourceFingerprint,
     analysis: structuredClone(input.analysis),
   };
-  const former = versions.find(item => item.id === targetEpisode.formalVersionId);
-  if (former) former.status = "已归档";
   versions.push(version);
 
   const characterIds = new Map<string, string>();
@@ -1023,7 +1486,7 @@ export async function confirmDramaScriptImport(files: DramaWorkspaceFiles, proje
       startTime: item.startTime, endTime: item.endTime, description: item.visualDescription, action: item.action, expression: "",
       size: item.size, angle: item.camera, composition: "", movement: item.movement, dialogue: "", sound: item.sound,
       duration: item.duration, imagePrompt: item.imagePrompt, videoPrompt: item.h3Prompt, referencePath: "",
-      aspectRatio: input.analysis.metadata.aspectRatio, productionStatus: "待制作", reviewStatus: "已确认", status: "已确认",
+      sourceScriptVersionId: version.id, aspectRatio: input.analysis.metadata.aspectRatio, productionStatus: "待制作", reviewStatus: "草稿", status: "草稿",
     };
     targetEpisode.shots.push(shot);
     shotIds.push(shot.id);
@@ -1034,8 +1497,7 @@ export async function confirmDramaScriptImport(files: DramaWorkspaceFiles, proje
   targetEpisode.characterIds = [...new Set(characterIds.values())];
   targetEpisode.scriptVersion = version.version;
   targetEpisode.scriptPath = sourcePath;
-  targetEpisode.formalVersionId = version.id;
-  targetEpisode.status = "已确认";
+  targetEpisode.status = "草稿";
   snapshot.targetDuration = input.analysis.metadata.duration;
   snapshot.storyOutline ||= input.analysis.metadata.summary;
   try {

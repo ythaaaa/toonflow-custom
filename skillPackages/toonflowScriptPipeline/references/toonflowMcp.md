@@ -4,15 +4,17 @@
 
 - 每次会话开始或工作区切换后先调用 getAppState。记录目标 connectionId、directory 和激活 canvasId；不要用上次会话缓存取代实时状态。
 - 所有业务读写都传入当前目标。服务端业务工具使用 target.connectionId 与 target.directory；画布操作还需确认当前画布及其所属项目/剧集。
-- 当前真实工具包括 getDramaProject、getEpisodeScripts、getDramaAssets、getEpisodeScenes、getEpisodeShots、getEpisodeVideoSegments、openDramaCanvas、getCanvas、findCanvasNodes、getCanvasNodes、getCanvasEdges、getNodeTools、nodeTools、addNode、connectNodes、moveNodes、renameNodes、createVideoSegment、updateVideoSegment。使用前查看当前 tools/list 的精确 schema；工具名或参数有变化时以实时 schema 为准。
+- 当前 Drama 工作流包括 getDramaProject、getEpisodeScripts、getDramaAssets、getEpisodeScenes、getEpisodeShots、getEpisodeVideoSegments、getDramaReviewStatus、getDramaNextActions、submitDramaReview、openDramaCanvas、getCanvas、findCanvasNodes、getCanvasNodes、getCanvasEdges、getNodeTools、nodeTools、addNode、connectNodes、moveNodes、renameNodes、createVideoSegment 和 updateVideoSegment。使用前查看当前 tools/list 的精确 schema；工具名或参数有变化时以实时 schema 为准。
 - 当前可见 MCP 工具没有创建工作区操作。不得用文件写入、直接修改内部数据库或复制工作区目录来绕过。若用户未指定现有安全工作区，报告缺口。
 
 ## 业务对象写入
 
 - 创建项尽量提供稳定 ID：projectId、seasonId、episodeId、characterId、lookId、assetId、sceneId、shotId、videoSegmentId、nodeId。重试前先读回；稳定 ID 存在且内容相同才视为幂等成功，存在冲突就停止，不通过换 ID 躲避冲突。
 - createDramaProject、createSeason、createEpisode、createScriptVersion、createCharacter、createCharacterLook、createDramaAsset、createScene、createShot、createVideoSegment 等属于真实业务 API。每次读它们的当前 schema，按项目/季度/剧集范围填参数。
-- createScriptVersion 新建的是草稿版本。confirmScriptVersion 会设置正式版，只能在创作者明确批准具体版本之后调用。
-- 多项业务写入可按当前 schema 使用 applyDramaBatch；最多25项，失败会返回已完成/失败/未执行项，不具备跨文件事务回滚。正式剧本确认不属于批次操作。批次失败后先读回已完成项，再从失败项恢复。
+- createScriptVersion 新建的是 G1 候选版本。审核记录由 submitDramaReview 提交，getDramaReviewStatus/getDramaNextActions 用于回读状态与阻塞项。MCP 不提供审核通过/退回工具；创作者必须从 Toonflow 审核工作台决策。通过后服务端才设置当前剧本正式版本。
+- 多项业务写入可按当前 schema 使用 applyDramaBatch；最多25项，失败会返回已完成/失败/未执行项，不具备跨文件事务回滚。批次仅能做草稿写入与审核提交，不能审批或生成媒体。失败后先读回已完成项，再从失败项恢复。
+- G1 未通过时不进入正式资产生产；G2 图片版本通过后才可供 G3/G4 使用。G3 导演镜头与 G4 视频生成片段保持独立，一个片段可引用多个导演镜头。
+- G4 审核通过不等于媒体生成授权。GPT 会员生图与 H3 生成必须另行取得范围明确的创作者批次授权，MCP 白名单也不开放媒体生成工具。
 - saveEpisodeDraft、createScriptVersion 与更新工具都要遵循当前修订号/稳定 ID 保护，不覆盖用户的现有正式稿。
 - 不调用 remove、DELETE、清理、覆盖用户媒体或原始数据。安全恢复以重读与幂等重试为主，不做数据删除式回滚。
 

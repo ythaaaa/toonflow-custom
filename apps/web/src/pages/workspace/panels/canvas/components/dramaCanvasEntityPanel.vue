@@ -22,7 +22,8 @@
         <el-form-item label="人物身份及性格"><el-input v-model="characterDraft.description" type="textarea" :rows="3" /></el-form-item>
         <el-form-item label="人物外貌描述"><el-input v-model="characterDraft.appearance" type="textarea" :rows="4" /></el-form-item>
         <el-form-item label="人物参考图与 GPT 会员生图">
-          <gptImageGenerator
+          <el-alert v-if="!g1Approved" title="当前分集剧本通过 G1 后，才能为正式资产提交生图任务。" type="warning" :closable="false" />
+          <gptImageGenerator v-else
             v-model:prompt="imagePrompt"
             v-model:aspectRatio="aspectRatio"
             :projectId="state.project.id"
@@ -47,7 +48,8 @@
         <el-form-item label="场景地点"><el-input v-model="sceneDraft.location" /></el-form-item>
         <el-form-item label="场景环境描述"><el-input v-model="sceneDraft.description" type="textarea" :rows="4" /></el-form-item>
         <el-form-item label="场景参考图与 GPT 会员生图">
-          <gptImageGenerator
+          <el-alert v-if="!g1Approved" title="当前分集剧本通过 G1 后，才能为正式资产提交生图任务。" type="warning" :closable="false" />
+          <gptImageGenerator v-else
             v-model:prompt="imagePrompt"
             v-model:aspectRatio="aspectRatio"
             :projectId="state.project.id"
@@ -98,7 +100,7 @@ import { computed, onScopeDispose, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 import gptImageGenerator from "@/components/drama/gptImageGenerator.vue";
 import useWorkspaceFiles from "@/lib/workspaceFiles";
-import { readEpisodeScript, saveDramaProject, saveEpisodeDraft, saveEpisodeScriptVersion, updateScene, updateShot, type DramaAsset, type DramaCharacter, type DramaProject, type DramaScene, type DramaShot } from "@/lib/dramaWorkspace";
+import { getDramaReviewStatus, readEpisodeScript, saveDramaProject, saveEpisodeDraft, saveEpisodeScriptVersion, updateScene, updateShot, type DramaAsset, type DramaCharacter, type DramaProject, type DramaScene, type DramaShot } from "@/lib/dramaWorkspace";
 import { dramaCharacterDisplayName, type DramaCanvasBinding, type DramaCanvasState } from "@/lib/dramaCanvas";
 import type { DramaWorkspaceFiles } from "@toonflow/drama-workspace";
 
@@ -112,6 +114,7 @@ const visible = ref(true);
 const loading = ref(false);
 const saving = ref(false);
 const saveError = ref("");
+const g1Approved = ref(false);
 const scriptDraft = ref("");
 const formalContent = ref("");
 const characterDraft = ref<DramaCharacter>();
@@ -265,6 +268,11 @@ async function loadPanel() {
   sceneDraft.value = undefined;
   try {
     const files = useWorkspaceFiles(state.directory);
+    if (binding.role === "character" || binding.role === "scene") {
+      const review = await getDramaReviewStatus(files, state.project, binding.episodeId);
+      if (request !== loadRequest) return;
+      g1Approved.value = review.gates.find(item => item.gate === "G1")?.status === "已通过";
+    }
     if (binding.role === "script" && episode) {
       const draft = await readEpisodeScript(files, state.project, binding.episodeId, state.manifestPath);
       const formal = version ? await files.readText(version.path) : "";

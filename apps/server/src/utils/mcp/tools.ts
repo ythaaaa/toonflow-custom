@@ -23,12 +23,13 @@ import { getRuntimePlatform } from "@/lib/platform";
 import { thinkingLevels } from "@/lib/modelReasoning";
 import {
   createCharacter as createDramaCharacter, createCharacterLook as createDramaCharacterLook,
-  createDramaAsset, createDramaProject, createEpisode as createDramaEpisode, createScene as createDramaScene,
+  createDramaAsset, createDramaAssetImageVersion, createDramaProject, createEpisode as createDramaEpisode, createScene as createDramaScene,
   createSeason as createDramaSeason, createShot as createDramaShot, createVideoSegment as createDramaVideoSegment, listDramaProjects as listDramaProjectFiles,
-  readEpisodeDraftSnapshot, saveDramaProject, saveEpisodeDraft, saveEpisodeScriptVersion, updateCharacter as updateDramaCharacter,
-  updateCharacterLook as updateDramaCharacterLook, updateDramaProject, updateDramaAsset, updateScriptReview,
+  getDramaNextActions, getDramaReviewStatus, readEpisodeDraftSnapshot, saveDramaProject, saveEpisodeDraft, saveEpisodeScriptVersion,
+  submitDramaReview, updateCharacter as updateDramaCharacter,
+  updateCharacterLook as updateDramaCharacterLook, updateDramaProject, updateDramaAsset,
   updateEpisode as updateDramaEpisode, updateScene as updateDramaScene, updateShot as updateDramaShot, updateVideoSegment as updateDramaVideoSegment,
-  type DramaAsset, type DramaEpisode, type DramaProject, type DramaWorkspaceFiles,
+  type DramaAsset, type DramaEpisode, type DramaProject, type DramaReviewGate, type DramaReviewObjectType, type DramaWorkspaceFiles,
 } from "@toonflow/drama-workspace";
 
 const targetSchema = z.strictObject({ connectionId: z.uuid().optional(), directory: z.string().min(1).max(4096).optional(), canvasId: z.string().min(1).max(256).optional() });
@@ -235,14 +236,15 @@ const dramaCharacterLookFields = {
 };
 const dramaAssetFields = {
   name: z.string().trim().min(1).max(500).optional(), description: z.string().max(20000).optional(), referencePath: z.string().max(4096).optional(),
-  role: z.string().trim().min(1).max(200).optional(), reviewStatus: z.enum(["草稿", "待审核", "已确认", "已归档"]).optional(),
+  role: z.string().trim().min(1).max(200).optional(), reviewStatus: z.enum(["草稿", "待审核", "已归档"]).optional(),
   sourceNodeId: z.string().min(1).max(256).optional(),
-  imageVersions: z.array(z.strictObject({ id: z.uuid(), filePath: z.string().min(1).max(4096), sourceNodeId: z.string().min(1).max(256), role: z.string().trim().min(1).max(200), reviewStatus: z.enum(["草稿", "待审核", "已确认", "已归档"]) })).min(1).max(100).optional(),
+  imageVersions: z.array(z.strictObject({ id: z.uuid(), filePath: z.string().min(1).max(4096), sourceNodeId: z.string().min(1).max(256), role: z.string().trim().min(1).max(200), reviewStatus: z.enum(["草稿", "待审核", "已归档"]) })).min(1).max(100).optional(),
   referenceAssetIds: z.array(z.string().max(256)).max(100).optional(), episodeId: z.string().max(256).optional(), sceneId: z.string().max(256).optional(),
   shotId: z.string().max(256).optional(), characterId: z.string().max(256).optional(),
 };
 const dramaShotFields = {
   sceneId: z.string().min(1).max(256).optional(), characterIds: z.array(z.string().max(256)).max(100).optional(),
+  sourceScriptVersionId: z.string().max(256).optional(), sourceScriptRef: z.string().max(10000).optional(),
   number: z.string().regex(/^SH\d{3,}$/i).max(32).optional(),
   startTime: z.string().max(100).optional(), endTime: z.string().max(100).optional(),
   description: z.string().max(20000).optional(), action: z.string().max(10000).optional(), expression: z.string().max(4000).optional(),
@@ -251,7 +253,7 @@ const dramaShotFields = {
   imagePrompt: z.string().max(20000).optional(), videoPrompt: z.string().max(20000).optional(), referencePath: z.string().max(4096).optional(),
   firstFrameAssetId: z.string().max(256).optional(), lastFrameAssetId: z.string().max(256).optional(), referenceAssetIds: z.array(z.string().max(256)).max(100).optional(), aspectRatio: z.string().regex(/^\d+(?:\.\d+)?:\d+(?:\.\d+)?$/).max(32).optional(),
   shotReferences: z.array(z.strictObject({ assetId: z.string().min(1).max(256), role: z.string().trim().min(1).max(200), order: z.number().int().positive() })).max(100).optional(),
-  productionStatus: z.enum(["待制作", "制作中", "已完成"]).optional(), reviewStatus: z.enum(["草稿", "待审核", "已确认", "已归档"]).optional(), status: z.enum(["草稿", "待审核", "已确认", "已归档"]).optional(), order: z.number().int().positive().optional(),
+  productionStatus: z.enum(["待制作", "制作中", "已完成"]).optional(), reviewStatus: z.enum(["草稿", "待审核"]).optional(), status: z.enum(["草稿", "待审核"]).optional(), order: z.number().int().positive().optional(),
 };
 const dramaShotCreateFields = dramaShotFields;
 
@@ -316,6 +318,24 @@ function getDramaTools(): McpTool[] {
   add("getEpisodeScenes", "读取指定剧集的场景列表。", dramaEpisodeSchema, async ({ projectId, episodeId }, directory) => requireEpisode((await loadDramaProject(directory, projectId)).project, episodeId).scenes);
   add("getEpisodeShots", "读取指定剧集的镜头列表，包含提示词、时长、画幅及素材关联字段。", dramaEpisodeSchema, async ({ projectId, episodeId }, directory) => requireEpisode((await loadDramaProject(directory, projectId)).project, episodeId).shots);
   add("getEpisodeVideoSegments", "读取指定剧集的视频生成片段及其导演镜头、参考图片关联。", dramaEpisodeSchema, async ({ projectId, episodeId }, directory) => requireEpisode((await loadDramaProject(directory, projectId)).project, episodeId).videoSegments ?? []);
+  add("getDramaReviewStatus", "读取指定剧集的 G1–G4 审核状态、版本依赖和历史意见。此工具只读。", dramaEpisodeSchema, async ({ projectId, episodeId }, directory) => {
+    const { files, project } = await loadDramaProject(directory, projectId);
+    return getDramaReviewStatus(files, project, episodeId);
+  });
+  add("getDramaNextActions", "读取指定剧集当前允许的创作关卡及阻塞原因；媒体生成授权始终单独确认。", dramaEpisodeSchema, async ({ projectId, episodeId }, directory) => {
+    const { files, project } = await loadDramaProject(directory, projectId);
+    return getDramaNextActions(files, project, episodeId);
+  });
+  add("submitDramaReview", "将当前 G1–G4 对象版本提交给创作者审核；仅能提交，不能通过或退回审核。使用稳定 UUID requestId 可安全重试。", dramaEpisodeSchema.extend({
+    gate: z.enum(["G1", "G2", "G3", "G4"]), objectType: z.enum(["scriptVersion", "asset", "character", "scene", "shot", "videoSegment"]),
+    objectId: z.string().min(1).max(256), requestId: z.uuid(),
+  }), async ({ projectId, ...input }, directory) => withDramaWriteLock(directory, async () => {
+    const data = await loadDramaProject(directory, projectId);
+    const result = await submitDramaReview(data.files, data.project, input as { episodeId: string; gate: DramaReviewGate; objectType: DramaReviewObjectType; objectId: string; requestId: string }, data.manifestPath);
+    const saved = (await loadDramaProject(directory, projectId)).project.reviewRecords?.find(item => item.requestId === input.requestId);
+    if (!saved) throw new Error("审核提交后回读失败");
+    return { record: saved, deduplicated: result.deduplicated, verified: true };
+  }));
   add("createVideoSegment", "创建与剧集绑定的视频生成片段；多个导演镜头可连接到同一片段，稳定 videoSegmentId 可安全重试。创建后用 openDramaCanvas 同步到原生视频生成节点。", dramaEpisodeSchema.extend({ videoSegmentId: z.uuid().optional(), name: z.string().trim().min(1).max(500) }), async ({ projectId, episodeId, videoSegmentId, name }, directory) => withDramaWriteLock(directory, async () => {
     const data = await loadDramaProject(directory, projectId);
     const before = requireEpisode(data.project, episodeId).videoSegments ?? [];
@@ -324,9 +344,16 @@ function getDramaTools(): McpTool[] {
     if (!saved || JSON.stringify(saved) !== JSON.stringify(segment)) throw new Error("视频片段写入后回读校验失败");
     return { segment: saved, deduplicated: before.some(item => item.id === saved.id), verified: true };
   }));
-  add("updateVideoSegment", "按稳定 videoSegmentId 更新当前剧集中的视频片段名称；导演镜头和参考图关系通过原生画布连线维护。", dramaEpisodeSchema.extend({ videoSegmentId: z.string().min(1).max(256), name: z.string().trim().min(1).max(500) }), async ({ projectId, episodeId, videoSegmentId, name }, directory) => withDramaWriteLock(directory, async () => {
+  const videoReferenceSchema = z.strictObject({ assetId: z.string().min(1).max(256), role: z.string().trim().min(1).max(200), order: z.number().int().positive() });
+  const updateVideoSegmentSchema = dramaEpisodeSchema.extend({
+    videoSegmentId: z.string().min(1).max(256), name: z.string().trim().min(1).max(500).optional(),
+    shotIds: z.array(z.string().min(1).max(256)).max(100).optional(), referenceAssetIds: z.array(z.string().min(1).max(256)).max(100).optional(),
+    referenceInputs: z.array(videoReferenceSchema).max(100).optional(), videoPrompt: z.string().max(20000).optional(),
+    duration: z.number().positive().max(3600).optional(), aspectRatio: z.string().regex(/^\d+(?:\.\d+)?:\d+(?:\.\d+)?$/).max(32).optional(),
+  }).refine(input => ["name", "shotIds", "referenceAssetIds", "referenceInputs", "videoPrompt", "duration", "aspectRatio"].some(key => input[key as keyof typeof input] !== undefined), "至少提供一个视频片段字段");
+  add("updateVideoSegment", "按稳定 videoSegmentId 更新片段提示词版本、导演镜头分组、参考图用途/顺序及时长画幅；不调用媒体生成。", updateVideoSegmentSchema, async ({ projectId, episodeId, videoSegmentId, ...patch }, directory) => withDramaWriteLock(directory, async () => {
     const data = await loadDramaProject(directory, projectId);
-    const segment = await updateDramaVideoSegment(data.files, data.project, episodeId, videoSegmentId, { name }, data.manifestPath);
+    const segment = await updateDramaVideoSegment(data.files, data.project, episodeId, videoSegmentId, patch, data.manifestPath);
     const saved = requireEpisode((await loadDramaProject(directory, projectId)).project, episodeId).videoSegments?.find(item => item.id === videoSegmentId);
     if (!saved || JSON.stringify(saved) !== JSON.stringify(segment)) throw new Error("视频片段更新后回读校验失败");
     return { segment: saved, verified: true };
@@ -364,7 +391,6 @@ function getDramaTools(): McpTool[] {
     if (version.status !== "草稿") throw new Error("候选剧本版本未保持草稿状态");
     return { episodeId, version, deduplicated: false, formalVersionId: data.project.episodes.find(item => item.id === episodeId)?.formalVersionId ?? null, verified: (await data.files.readText(version.path)) === content };
   }));
-  add("confirmScriptVersion", "将指定剧集中的历史版本设为正式版。该操作独立于保存工作稿和创建版本；旧正式版本会按现有规则归档。", dramaEpisodeSchema.extend({ versionId: z.string().min(1).max(256), confirmed: z.literal(true) }), async ({ projectId, episodeId, versionId }, directory) => withDramaWriteLock(directory, async () => { const { files, project, manifestPath } = await loadDramaProject(directory, projectId); await updateScriptReview(files, project, episodeId, versionId, "已确认", manifestPath); const saved = (await loadDramaProject(directory, projectId)).project; const formalVersionId = saved.episodes.find(item => item.id === episodeId)?.formalVersionId; return { episodeId, formalVersionId, verified: formalVersionId === versionId }; }));
   add("createEpisode", "在指定季度创建草稿分集；使用 episodeId 或显式标题作为稳定键，重复请求会返回原分集。", dramaProjectSchema.extend({ seasonId: z.string().min(1).max(256), episodeId: z.uuid().optional(), title: z.string().trim().min(1).max(500).optional(), outline: z.string().max(20000).optional() }), async ({ projectId, seasonId, episodeId, title, outline }, directory) => withDramaWriteLock(directory, async () => {
     if (!episodeId && !title) throw new Error("创建分集必须提供 episodeId 或明确标题，以便安全重试");
     const data = await loadDramaProject(directory, projectId);
@@ -440,6 +466,19 @@ function getDramaTools(): McpTool[] {
     if (!saved) throw new Error("资产写入后回读校验失败");
     return { asset: saved, deduplicated: before.has(asset.id), verified: true };
   }));
+  add("createDramaAssetImageVersion", "为已有图片资产追加一个新版本；保留旧文件和版本，不覆盖或复制素材，新版本初始为草稿。", dramaProjectSchema.extend({
+    assetId: z.string().min(1).max(256), imageVersionId: z.uuid().optional(), filePath: z.string().min(1).max(4096),
+    sourceNodeId: z.string().min(1).max(256), role: z.string().trim().min(1).max(200),
+  }), async ({ projectId, assetId, imageVersionId, filePath, sourceNodeId, role }, directory) => withDramaWriteLock(directory, async () => {
+    await validateDramaReferencePath(directory, filePath);
+    const { path } = await resolveWorkspacePath(directory, filePath);
+    if (!(await stat(path)).isFile()) throw new Error(`图片版本文件不存在：${filePath}`);
+    const data = await loadDramaProject(directory, projectId);
+    const result = await createDramaAssetImageVersion(data.files, data.project, assetId, { id: imageVersionId, filePath, sourceNodeId, role }, data.manifestPath);
+    const saved = (await loadDramaProject(directory, projectId)).project.assets.find(item => item.id === assetId);
+    if (!saved?.imageVersions?.some(item => item.id === result.version.id)) throw new Error("图片版本追加后回读校验失败");
+    return { asset: saved, version: result.version, deduplicated: result.deduplicated, verified: true };
+  }));
   add("updateDramaAsset", "更新项目内资产说明、引用路径和人物/场景/镜头关系；不能替换已生成图片的文件路径。", dramaProjectSchema.extend({ assetId: z.string().min(1).max(256), ...dramaAssetFields, imageVersions: z.never().optional() }), async ({ projectId, assetId, ...patch }, directory) => withDramaWriteLock(directory, async () => {
     if (!Object.keys(patch).length) throw new Error("至少提供一个资产字段");
     await validateDramaReferencePath(directory, patch.referencePath);
@@ -486,8 +525,8 @@ function getDramaTools(): McpTool[] {
     if (!saved || JSON.stringify(saved) !== JSON.stringify(shot)) throw new Error("镜头写入后回读校验失败");
     return { shot: saved, verified: true };
   }));
-  const batchSchema = z.strictObject({ operations: z.array(z.strictObject({ tool: z.enum(["saveEpisodeDraft", "createScriptVersion", "createSeason", "createEpisode", "updateDramaProject", "updateEpisode", "createCharacter", "updateCharacter", "createCharacterLook", "updateCharacterLook", "createDramaAsset", "updateDramaAsset", "createScene", "updateScene", "createShot", "updateShot", "createVideoSegment", "updateVideoSegment"]), args: z.record(z.string(), z.unknown()) })).min(1).max(25) });
-  tools.push(wrapTool("applyDramaBatch", "在同一工作区、同一项目内顺序执行最多25项写操作；失败后停止并返回已完成、失败、未执行项，重试可复用创建请求中的稳定 ID。每项单独读回核验，不提供跨文件事务回滚；批处理不含正式剧本确认操作。", z.toJSONSchema(batchSchema), async (raw, target, signal) => {
+  const batchSchema = z.strictObject({ operations: z.array(z.strictObject({ tool: z.enum(["saveEpisodeDraft", "createScriptVersion", "createSeason", "createEpisode", "updateDramaProject", "updateEpisode", "createCharacter", "updateCharacter", "createCharacterLook", "updateCharacterLook", "createDramaAsset", "createDramaAssetImageVersion", "updateDramaAsset", "createScene", "updateScene", "createShot", "updateShot", "createVideoSegment", "updateVideoSegment", "submitDramaReview"]), args: z.record(z.string(), z.unknown()) })).min(1).max(25) });
+  tools.push(wrapTool("applyDramaBatch", "在同一工作区、同一项目内顺序执行最多25项草稿写入或审核提交；创作者通过/退回和媒体生成不属于批处理。失败后返回已完成、失败、未执行项，不提供跨文件事务回滚。", z.toJSONSchema(batchSchema), async (raw, target, signal) => {
     const { operations } = batchSchema.parse(raw);
     const directory = await resolveDramaWorkspace(target);
     const projectIds = new Set(operations.map(item => item.args.projectId).filter((id): id is string => typeof id === "string"));

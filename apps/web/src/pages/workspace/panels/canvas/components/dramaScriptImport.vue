@@ -4,7 +4,7 @@
       <el-steps :active="analysis ? 2 : sourceText ? 1 : 0" finishStatus="success" simple>
         <el-step title="选择并预览原文" />
         <el-step title="AI 结构化分析" />
-        <el-step title="审核后导入画布" />
+        <el-step title="核对后创建候选稿" />
       </el-steps>
 
       <section class="sourcePanel">
@@ -27,7 +27,7 @@
           </div>
           <div>
             <el-tag>{{ modelLabel }}</el-tag>
-            <el-tag type="info">已逐项审核 {{ reviewed.size }} / {{ reviewTotal }}</el-tag>
+            <el-tag type="info">已逐项核对 {{ reviewed.size }} / {{ reviewTotal }}</el-tag>
           </div>
         </div>
 
@@ -52,7 +52,7 @@
             <el-collapse>
               <el-collapse-item v-for="character in analysis.characters" :key="character.key" :name="character.key">
                 <template #title>
-                  <div class="itemTitle"><strong>{{ character.name }}</strong><el-tag size="small">{{ character.key }}</el-tag><el-checkbox :modelValue="isReviewed(`character:${character.key}`)" @click.stop @change="toggleReviewed(`character:${character.key}`, $event)">已审核</el-checkbox></div>
+                  <div class="itemTitle"><strong>{{ character.name }}</strong><el-tag size="small">{{ character.key }}</el-tag><el-checkbox :modelValue="isReviewed(`character:${character.key}`)" @click.stop @change="toggleReviewed(`character:${character.key}`, $event)">已核对</el-checkbox></div>
                 </template>
                 <el-form labelPosition="top" class="entityForm">
                   <el-form-item label="名称"><el-input v-model="character.name" /></el-form-item>
@@ -70,7 +70,7 @@
             <el-collapse>
               <el-collapse-item v-for="scene in analysis.scenes" :key="scene.key" :name="scene.key">
                 <template #title>
-                  <div class="itemTitle"><strong>{{ scene.name }}</strong><el-tag size="small">{{ scene.key }}</el-tag><el-checkbox :modelValue="isReviewed(`scene:${scene.key}`)" @click.stop @change="toggleReviewed(`scene:${scene.key}`, $event)">已审核</el-checkbox></div>
+                  <div class="itemTitle"><strong>{{ scene.name }}</strong><el-tag size="small">{{ scene.key }}</el-tag><el-checkbox :modelValue="isReviewed(`scene:${scene.key}`)" @click.stop @change="toggleReviewed(`scene:${scene.key}`, $event)">已核对</el-checkbox></div>
                 </template>
                 <el-form labelPosition="top" class="entityForm">
                   <el-form-item label="名称"><el-input v-model="scene.name" /></el-form-item>
@@ -92,7 +92,7 @@
             <el-collapse>
               <el-collapse-item v-for="shot in analysis.shots" :key="shot.number" :name="shot.number">
                 <template #title>
-                  <div class="itemTitle"><strong>{{ shot.number }} · {{ shot.title }}</strong><span>{{ shot.startTime }}–{{ shot.endTime }} · {{ shot.duration }} 秒</span><el-checkbox :modelValue="isReviewed(`shot:${shot.number}`)" @click.stop @change="toggleReviewed(`shot:${shot.number}`, $event)">已审核</el-checkbox></div>
+                  <div class="itemTitle"><strong>{{ shot.number }} · {{ shot.title }}</strong><span>{{ shot.startTime }}–{{ shot.endTime }} · {{ shot.duration }} 秒</span><el-checkbox :modelValue="isReviewed(`shot:${shot.number}`)" @click.stop @change="toggleReviewed(`shot:${shot.number}`, $event)">已核对</el-checkbox></div>
                 </template>
                 <el-form labelPosition="top" class="shotForm">
                   <el-form-item label="标题"><el-input v-model="shot.title" /></el-form-item>
@@ -116,7 +116,7 @@
 
           <el-tab-pane :label="`参考资产 ${analysis.referenceAssets.length}`" name="assets">
             <article v-for="(asset, index) in analysis.referenceAssets" :key="`${asset.kind}:${asset.name}:${index}`" class="reviewCard">
-              <div class="itemTitle"><el-tag>{{ assetKindLabel[asset.kind] }}</el-tag><strong>{{ asset.name }}</strong><el-checkbox :modelValue="isReviewed(`asset:${index}`)" @change="toggleReviewed(`asset:${index}`, $event)">已审核</el-checkbox></div>
+              <div class="itemTitle"><el-tag>{{ assetKindLabel[asset.kind] }}</el-tag><strong>{{ asset.name }}</strong><el-checkbox :modelValue="isReviewed(`asset:${index}`)" @change="toggleReviewed(`asset:${index}`, $event)">已核对</el-checkbox></div>
               <el-input v-model="asset.description" type="textarea" :rows="3" />
               <span>人物：{{ relationLabels(asset.characterKeys, "character") || "无" }} · 场景：{{ relationLabels(asset.sceneKeys, "scene") || "无" }} · 镜头：{{ asset.shotNumbers.join("、") || "无" }}</span>
             </article>
@@ -124,7 +124,7 @@
 
           <el-tab-pane :label="`连续性 ${analysis.continuityConstraints.length}`" name="continuity">
             <article v-for="(constraint, index) in analysis.continuityConstraints" :key="`${constraint.category}:${index}`" class="reviewCard">
-              <div class="itemTitle"><el-tag>{{ continuityLabel[constraint.category] }}</el-tag><span>{{ constraint.shotNumbers.join("、") || "全片" }}</span><el-checkbox :modelValue="isReviewed(`constraint:${index}`)" @change="toggleReviewed(`constraint:${index}`, $event)">已审核</el-checkbox></div>
+              <div class="itemTitle"><el-tag>{{ continuityLabel[constraint.category] }}</el-tag><span>{{ constraint.shotNumbers.join("、") || "全片" }}</span><el-checkbox :modelValue="isReviewed(`constraint:${index}`)" @change="toggleReviewed(`constraint:${index}`, $event)">已核对</el-checkbox></div>
               <el-input v-model="constraint.description" type="textarea" :rows="3" />
             </article>
           </el-tab-pane>
@@ -132,7 +132,7 @@
           <el-tab-pane :label="`待确认 ${analysis.pendingQuestions.length}`" name="questions">
             <el-alert v-if="!analysis.pendingQuestions.length" title="AI 未识别到需要用户决定的备选方案" type="success" :closable="false" />
             <article v-for="question in analysis.pendingQuestions" :key="question.id" class="reviewCard pendingCard">
-              <div class="itemTitle"><strong>{{ question.question }}</strong><el-checkbox :modelValue="isReviewed(`question:${question.id}`)" @change="toggleReviewed(`question:${question.id}`, $event)">已审核</el-checkbox></div>
+              <div class="itemTitle"><strong>{{ question.question }}</strong><el-checkbox :modelValue="isReviewed(`question:${question.id}`)" @change="toggleReviewed(`question:${question.id}`, $event)">已核对</el-checkbox></div>
               <el-select v-model="question.options" multiple filterable allowCreate defaultFirstOption aria-label="待确认选项"><el-option v-for="option in question.options" :key="option" :label="option" :value="option" /></el-select>
               <el-input v-model="question.reason" type="textarea" :rows="2" />
             </article>
@@ -145,12 +145,12 @@
 
     <template #footer>
       <div class="footerActions">
-        <span v-if="analysis">确认后将写入 {{ state.project.name }} / {{ currentEpisode?.title }}，并由原生画布同步节点与连线。</span>
+        <span v-if="analysis">将创建待 G1 审核的候选剧本和草稿分镜；G1 通过前不会进入正式资产生产。</span>
         <span v-else />
         <div>
           <el-button :disabled="busy" @click="visible = false">取消</el-button>
           <el-button v-if="!analysis" type="primary" :loading="analyzing" :disabled="!sourceText || !selectedModel" @click="analyze">使用订阅模型分析</el-button>
-          <el-button v-else type="primary" :loading="confirming" @click="confirmImport">整体确认并创建画布节点</el-button>
+          <el-button v-else type="primary" :loading="confirming" @click="confirmImport">创建候选稿并同步画布</el-button>
         </div>
       </div>
     </template>
@@ -250,7 +250,7 @@ async function analyze() {
     modelLabel.value = data.data.model.label;
     activeTab.value = "metadata";
     reviewed.value = new Set();
-    ElMessage.success("AI 结构化分析完成，请审核后再导入画布");
+    ElMessage.success("AI 结构化分析完成，请核对后创建待 G1 审核的候选稿");
   } catch (error) {
     if (!requestController.signal.aborted) operationError.value = errorMessage(error, "AI 剧本分析失败");
   } finally { analyzing.value = false; }
@@ -261,9 +261,9 @@ async function confirmImport() {
   if (!currentAnalysis || !sourceFingerprint.value || confirming.value) return;
   try {
     await ElMessageBox.confirm(
-      `将创建或复用 1 个正式剧本、${currentAnalysis.characters.length} 个人物、${currentAnalysis.scenes.length} 个场景和 ${currentAnalysis.shots.length} 个镜头。现有画布节点位置不会被重排。`,
-      "确认导入当前画布？",
-      { type: "warning", confirmButtonText: "确认并创建", cancelButtonText: "继续审核" },
+      `将创建或复用 1 个 G1 候选剧本、${currentAnalysis.characters.length} 个人物、${currentAnalysis.scenes.length} 个草稿场景和 ${currentAnalysis.shots.length} 个草稿镜头。G1 通过前这些内容不会进入正式资产生产。`,
+      "创建候选稿并同步画布？",
+      { type: "warning", confirmButtonText: "创建候选稿", cancelButtonText: "继续核对" },
     );
   } catch { return; }
   confirming.value = true;

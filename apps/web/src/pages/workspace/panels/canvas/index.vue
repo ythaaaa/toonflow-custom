@@ -134,6 +134,11 @@
       :mutateProject="mutateDramaProject"
       @closed="closeDramaEntityPanel"
       @saved="refreshDramaCanvasState" />
+    <dramaReviewPanel
+      v-if="dramaCanvasState"
+      :key="`${dramaCanvasState.project.id}:${dramaCanvasState.episodeId}`"
+      :state="dramaCanvasState"
+      :mutateProject="mutateDramaProject" />
     <el-dialog v-if="currentUser?.role !== 'user'" :modelValue="!!assetSelection" class="referenceAssetDialog" title="全局素材库" width="min(1200px, 88vw)" alignCenter appendToBody destroyOnClose @update:modelValue="finishAssetSelection()">
       <assetLibrary :modelValue="!!assetSelection" expanded :canSelect="canSelectAsset" :selecting="assetSelecting" @select="selectAsset" />
     </el-dialog>
@@ -220,6 +225,7 @@ import dramaCanvasNode from "./components/dramaCanvasNode.vue";
 import dramaCanvasShotPanel from "./components/dramaCanvasShotPanel.vue";
 import dramaCanvasEntityPanel from "./components/dramaCanvasEntityPanel.vue";
 import dramaScriptImport from "./components/dramaScriptImport.vue";
+import dramaReviewPanel from "./components/dramaReviewPanel.vue";
 import { currentUser } from "@/stores/multiTenant";
 import { generalSettings } from "@/stores/settings";
 import { getShortcutBindings, shortcutLabel, shortcutMatches, shortcutPressed } from "@/lib/canvasShortcuts";
