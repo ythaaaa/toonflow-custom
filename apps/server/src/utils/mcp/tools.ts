@@ -7,7 +7,7 @@ import { realpath, stat, mkdir, readdir, readFile } from "@toonflow/file";
 import { z } from "zod";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { CanvasContext } from "@toonflow/tools-scaffold/runtime";
-import { canvasOperations } from "@toonflow/tool-canvas/runtime";
+import { canvasOperations, canvasSchemas } from "@toonflow/tool-canvas/runtime";
 import type { McpTool } from "@toonflow/mcp";
 import { createAgentTools } from "@/agent/tools";
 import { run as runAgent } from "@/agent";
@@ -235,6 +235,9 @@ const dramaCharacterLookFields = {
 };
 const dramaAssetFields = {
   name: z.string().trim().min(1).max(500).optional(), description: z.string().max(20000).optional(), referencePath: z.string().max(4096).optional(),
+  role: z.string().trim().min(1).max(200).optional(), reviewStatus: z.enum(["草稿", "待审核", "已确认", "已归档"]).optional(),
+  sourceNodeId: z.string().min(1).max(256).optional(),
+  imageVersions: z.array(z.strictObject({ id: z.uuid(), filePath: z.string().min(1).max(4096), sourceNodeId: z.string().min(1).max(256), role: z.string().trim().min(1).max(200), reviewStatus: z.enum(["草稿", "待审核", "已确认", "已归档"]) })).min(1).max(100).optional(),
   referenceAssetIds: z.array(z.string().max(256)).max(100).optional(), episodeId: z.string().max(256).optional(), sceneId: z.string().max(256).optional(),
   shotId: z.string().max(256).optional(), characterId: z.string().max(256).optional(),
 };
@@ -247,6 +250,7 @@ const dramaShotFields = {
   dialogue: z.string().max(10000).optional(), sound: z.string().max(4000).optional(), duration: z.number().positive().max(3600).optional(),
   imagePrompt: z.string().max(20000).optional(), videoPrompt: z.string().max(20000).optional(), referencePath: z.string().max(4096).optional(),
   firstFrameAssetId: z.string().max(256).optional(), lastFrameAssetId: z.string().max(256).optional(), referenceAssetIds: z.array(z.string().max(256)).max(100).optional(), aspectRatio: z.string().regex(/^\d+(?:\.\d+)?:\d+(?:\.\d+)?$/).max(32).optional(),
+  shotReferences: z.array(z.strictObject({ assetId: z.string().min(1).max(256), role: z.string().trim().min(1).max(200), order: z.number().int().positive() })).max(100).optional(),
   productionStatus: z.enum(["待制作", "制作中", "已完成"]).optional(), reviewStatus: z.enum(["草稿", "待审核", "已确认", "已归档"]).optional(), status: z.enum(["草稿", "待审核", "已确认", "已归档"]).optional(), order: z.number().int().positive().optional(),
 };
 const dramaShotCreateFields = dramaShotFields;
@@ -424,6 +428,11 @@ function getDramaTools(): McpTool[] {
     assetId: z.uuid().optional(), kind: z.enum(["scene", "prop", "image"]), ...dramaAssetFields, name: z.string().trim().min(1).max(500),
   }), async ({ projectId, assetId, ...input }, directory) => withDramaWriteLock(directory, async () => {
     await validateDramaReferencePath(directory, input.referencePath);
+    for (const version of input.imageVersions ?? []) {
+      await validateDramaReferencePath(directory, version.filePath);
+      const { path } = await resolveWorkspacePath(directory, version.filePath);
+      if (!(await stat(path)).isFile()) throw new Error(`图片版本文件不存在：${version.filePath}`);
+    }
     const data = await loadDramaProject(directory, projectId);
     const before = new Set(data.project.assets.map(item => item.id));
     const asset = await createDramaAsset(data.files, data.project, { ...input, ...(assetId ? { id: assetId } : {}) }, data.manifestPath);
@@ -431,7 +440,7 @@ function getDramaTools(): McpTool[] {
     if (!saved) throw new Error("资产写入后回读校验失败");
     return { asset: saved, deduplicated: before.has(asset.id), verified: true };
   }));
-  add("updateDramaAsset", "更新项目内资产说明、引用路径和人物/场景/镜头关系；不能替换已生成图片的文件路径。", dramaProjectSchema.extend({ assetId: z.string().min(1).max(256), ...dramaAssetFields }), async ({ projectId, assetId, ...patch }, directory) => withDramaWriteLock(directory, async () => {
+  add("updateDramaAsset", "更新项目内资产说明、引用路径和人物/场景/镜头关系；不能替换已生成图片的文件路径。", dramaProjectSchema.extend({ assetId: z.string().min(1).max(256), ...dramaAssetFields, imageVersions: z.never().optional() }), async ({ projectId, assetId, ...patch }, directory) => withDramaWriteLock(directory, async () => {
     if (!Object.keys(patch).length) throw new Error("至少提供一个资产字段");
     await validateDramaReferencePath(directory, patch.referencePath);
     const data = await loadDramaProject(directory, projectId);
@@ -604,6 +613,39 @@ export async function getMcpTools(): Promise<McpTool[]> {
       return callControl(connection.id, operation.name, { ...args }, signal, directory);
     }));
   }
+  const editNodeSchema = canvasSchemas.nodeTools.safeExtend({
+    name: z.enum(["node:getConfig", "node:setConfig", "node:setImage", "node:setPrompt", "node:setText"]),
+  });
+  tools.push(wrapTool("editNode", "调用节点已注册的读取或编辑函数；仅允许配置、图片引用、提示词及文本操作，不允许媒体生成。调用前用 getNodeTools 获取目标节点函数及参数 schema。", z.toJSONSchema(editNodeSchema), async (input, target, signal) => {
+    const args = editNodeSchema.parse(input);
+    const { connection, directory } = await resolveTarget(target);
+    if (!connection) throw new Error("请先打开 Toonflow 桌面或网页");
+    return callControl(connection.id, "nodeTools", args, signal, directory);
+  }));
+  const canvasBatchSchema = z.strictObject({ operations: z.array(z.discriminatedUnion("tool", [
+    z.strictObject({ tool: z.literal("addNode"), args: canvasSchemas.addNode.safeExtend({ nodeId: z.string().min(1).max(256) }) }),
+    z.strictObject({ tool: z.literal("renameNodes"), args: canvasSchemas.renameNodes }),
+    z.strictObject({ tool: z.literal("moveNodes"), args: canvasSchemas.moveNodes }),
+    z.strictObject({ tool: z.literal("connectNodes"), args: canvasSchemas.connectNodes }),
+    z.strictObject({ tool: z.literal("editNode"), args: editNodeSchema }),
+  ])).min(1).max(25) });
+  tools.push(wrapTool("applyCanvasBatch", "在当前画布顺序执行最多25项节点创建、改名、移动、连线或安全节点编辑；创建必须传稳定 nodeId。失败立即停止，返回已完成项、失败项及未执行项；已完成项不回滚。", z.toJSONSchema(canvasBatchSchema), async (input, target, signal) => {
+    const { operations } = canvasBatchSchema.parse(input);
+    const completed: { index: number; tool: string; result: unknown }[] = [];
+    for (const [index, operation] of operations.entries()) {
+      signal.throwIfAborted();
+      try {
+        const { connection, directory } = await resolveTarget(target);
+        if (!connection) throw new Error("请先打开 Toonflow 桌面或网页");
+        const result = await callControl(connection.id, operation.tool === "editNode" ? "nodeTools" : operation.tool, operation.args, signal, directory);
+        completed.push({ index, tool: operation.tool, result });
+      } catch (cause) {
+        if (signal.aborted) throw cause;
+        return { completed, failed: { index, tool: operation.tool, message: cause instanceof Error ? cause.message : String(cause) }, notRun: operations.slice(index + 1).map((item, offset) => ({ index: index + offset + 1, tool: item.tool })) };
+      }
+    }
+    return { completed, failed: null, notRun: [] };
+  }));
   tools.push(...getDramaTools());
   const fileSchema = z.strictObject({
     action: z.enum(["list", "mkdir", "rename", "remove", "readBinary", "writeBinary"]), path: z.string().max(4096).default(""),

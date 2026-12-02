@@ -318,10 +318,11 @@ const connectedReferenceIds = computed(() => {
     const source = flow.findNode(edge.source);
     const target = flow.findNode(edge.target);
     const binding = readDramaCanvasBinding(source?.data);
-    const relation = source && target ? resolveDramaCanvasRelation(source, target) : undefined;
+    const relation = (edge.data as { dramaRelation?: DramaCanvasRelation } | undefined)?.dramaRelation
+      ?? (source && target ? resolveDramaCanvasRelation(source, target) : undefined);
     if (!binding || !relation) return [];
     if (edge.target === generatorNode?.id) {
-      return relation?.kind === "imageAssetImageGenerator" && binding.assetId ? [binding.assetId] : [];
+      return relation?.kind === "imageAssetImageGenerator" && relation.assetId ? [relation.assetId] : [];
     }
     if (binding.role === "character") return binding.characterId ? [binding.characterId] : [];
     if (binding.role === "scene") {
@@ -522,6 +523,7 @@ provide("nodePersistence", () => {
 });
 type DramaNodeSpec = { binding: DramaCanvasBinding; label: string; position: XYPosition; handles: NodeHandle[]; deletable: boolean; type: string };
 type DramaEdgeSpec = { source: string; sourceHandle: string; target: string; targetHandle: string };
+type DramaBindingEdgeSpec = { sourceBinding: DramaCanvasBinding; sourceHandle: string; targetBinding: DramaCanvasBinding; targetHandle: string; relation?: DramaCanvasRelation };
 
 async function openDramaCanvas(target: DramaCanvasTarget, externalSignal?: AbortSignal) {
   const directory = project.value?.directory;
@@ -560,13 +562,13 @@ async function openDramaCanvas(target: DramaCanvasTarget, externalSignal?: Abort
   return canvasPath;
 }
 
-function dramaNodeSpec(role: DramaCanvasRole, projectId: string, episodeId: string, label: string, position: XYPosition, ids: Partial<Pick<DramaCanvasBinding, "scriptVersionId" | "characterId" | "sceneId" | "shotId" | "assetId" | "order">> = {}): DramaNodeSpec {
+function dramaNodeSpec(role: DramaCanvasRole, projectId: string, episodeId: string, label: string, position: XYPosition, ids: Partial<Pick<DramaCanvasBinding, "scriptVersionId" | "characterId" | "sceneId" | "shotId" | "assetId" | "imageVersionId" | "order">> = {}): DramaNodeSpec {
   return { binding: { role, projectId, episodeId, ...ids }, label, position, handles: structuredClone(dramaNodeHandles[role]), deletable: role === "character" || role === "scene" || role === "shot", type: "dramaNode" };
 }
 
 function buildDramaCanvasSpecs(project: DramaCanvasState["project"], episode: DramaEpisode, layoutVersion: 1 | 2 = 2) {
   const nodes: DramaNodeSpec[] = [];
-  const edges: { sourceBinding: DramaCanvasBinding; sourceHandle: string; targetBinding: DramaCanvasBinding; targetHandle: string }[] = [];
+  const edges: DramaBindingEdgeSpec[] = [];
   const sceneRowGap = layoutVersion === 1 ? 500 : 700;
   const generatorOffset = layoutVersion === 1 ? 210 : 280;
   const versions = project.scriptVersions[episode.id] ?? [];
@@ -611,7 +613,7 @@ function buildDramaCanvasSpecs(project: DramaCanvasState["project"], episode: Dr
     }
     project.assets.filter(asset => asset.shotId === shot.id && resolveDramaReferenceImage(project, asset.id)
       && (!asset.projectId || asset.projectId === project.id) && (!asset.episodeId || asset.episodeId === episode.id)).forEach((asset, assetIndex) => {
-      const assetBinding = dramaNodeSpec("imageAsset", project.id, episode.id, asset.name || `${shot.number} 图片素材`, { x: position.x + 310 + assetIndex * 300, y: position.y + 210 }, { assetId: asset.id, sceneId: shot.sceneId, shotId: shot.id, order });
+      const assetBinding = dramaNodeSpec("imageAsset", project.id, episode.id, asset.name || `${shot.number} 图片素材`, { x: position.x + 310 + assetIndex * 300, y: position.y + 210 }, { assetId: asset.id, imageVersionId: asset.imageVersions?.at(-1)?.id, sceneId: shot.sceneId, shotId: shot.id, order });
       nodes.push(assetBinding);
       if (asset.generatedBy === "gptImageSubscription" || !(shot.referenceAssetIds ?? []).includes(asset.id)) {
         edges.push({ sourceBinding: imageBinding.binding, sourceHandle: "image", targetBinding: assetBinding.binding, targetHandle: "image" });
@@ -635,14 +637,17 @@ function buildDramaCanvasSpecs(project: DramaCanvasState["project"], episode: Dr
   const shotIds = new Set(shots.map(shot => shot.id));
   project.assets.filter(asset => resolveDramaReferenceImage(project, asset.id) && (!asset.projectId || asset.projectId === project.id)
     && (!asset.episodeId || asset.episodeId === episode.id) && (!asset.shotId || !shotIds.has(asset.shotId))).forEach((asset, index) => {
-    nodes.push(dramaNodeSpec("imageAsset", project.id, episode.id, asset.name || "图片素材", { x: 420 + index * 300, y: 220 + scenes.length * sceneRowGap + (layoutVersion === 1 ? 250 : 350) }, { assetId: asset.id }));
+    nodes.push(dramaNodeSpec("imageAsset", project.id, episode.id, asset.name || "图片素材", { x: 420 + index * 300, y: 220 + scenes.length * sceneRowGap + (layoutVersion === 1 ? 250 : 350) }, { assetId: asset.id, imageVersionId: asset.imageVersions?.at(-1)?.id }));
   });
   const usedReferenceIds = new Set([...shots.flatMap(shot => shot.referenceAssetIds ?? []), ...videoSegments.flatMap(segment => segment.referenceAssetIds)]);
   const characterReferenceIds = project.characters.filter(character => !character.archived || usedReferenceIds.has(`character:${character.id}`)
     || (character.looks ?? []).some(look => usedReferenceIds.has(`look:${character.id}:${look.id}`))).flatMap(character => [
     ...(character.referencePath ? [`character:${character.id}`] : []),
     ...(character.looks ?? []).flatMap(look => look.referencePath ? [`look:${character.id}:${look.id}`] : []),
-  ]).filter(referenceId => !!resolveDramaReferenceImage(project, referenceId));
+  ]).filter(referenceId => {
+    const reference = resolveDramaReferenceImage(project, referenceId);
+    return !!reference && !project.assets.some(asset => asset.kind === "image" && asset.referencePath === reference.referencePath);
+  });
   characterReferenceIds.forEach((assetId, index) => {
     const reference = resolveDramaReferenceImage(project, assetId)!;
     nodes.push(dramaNodeSpec("imageAsset", project.id, episode.id, reference.name, { x: 420 + (project.assets.length + index) * 300, y: 220 + scenes.length * sceneRowGap + (layoutVersion === 1 ? 250 : 350) }, { assetId }));
@@ -651,10 +656,12 @@ function buildDramaCanvasSpecs(project: DramaCanvasState["project"], episode: Dr
     const generatorBinding = nodes.find(item => item.binding.role === "gptImage" && item.binding.shotId === shot.id)?.binding;
     if (!generatorBinding) continue;
     for (const assetId of new Set(shot.referenceAssetIds ?? [])) {
-      if (!resolveDramaReferenceImage(project, assetId)) throw new Error(`镜头“${shot.number}”引用的图片素材不存在或不是图片：${assetId}`);
-      const assetBinding = nodes.find(item => item.binding.role === "imageAsset" && item.binding.assetId === assetId)?.binding;
+      const reference = resolveDramaReferenceImage(project, assetId);
+      if (!reference) throw new Error(`镜头“${shot.number}”引用的图片素材不存在或不是图片：${assetId}`);
+      const canonicalAsset = project.assets.find(asset => asset.kind === "image" && asset.referencePath === reference.referencePath);
+      const assetBinding = nodes.find(item => item.binding.role === "imageAsset" && item.binding.assetId === (canonicalAsset?.id ?? assetId))?.binding;
       if (!assetBinding) throw new Error(`镜头“${shot.number}”引用的图片素材不属于当前分集：${assetId}`);
-      edges.push({ sourceBinding: assetBinding, sourceHandle: "reference", targetBinding: generatorBinding, targetHandle: "reference" });
+      edges.push({ sourceBinding: assetBinding, sourceHandle: "reference", targetBinding: generatorBinding, targetHandle: "reference", relation: { kind: "imageAssetImageGenerator", projectId: project.id, episodeId: episode.id, shotId: shot.id, assetId } });
     }
   }
   for (const [index, segment] of videoSegments.entries()) {
@@ -669,10 +676,12 @@ function buildDramaCanvasSpecs(project: DramaCanvasState["project"], episode: Dr
       edges.push({ sourceBinding: shotBinding, sourceHandle: "shot", targetBinding: binding, targetHandle: "directorShots" });
     }
     for (const referenceId of segment.referenceAssetIds) {
-      if (!resolveDramaReferenceImage(project, referenceId)) throw new Error(`视频片段“${segment.name}”引用的图片素材不存在或不是图片：${referenceId}`);
-      const assetBinding = nodes.find(item => item.binding.role === "imageAsset" && item.binding.assetId === referenceId)?.binding;
+      const reference = resolveDramaReferenceImage(project, referenceId);
+      if (!reference) throw new Error(`视频片段“${segment.name}”引用的图片素材不存在或不是图片：${referenceId}`);
+      const canonicalAsset = project.assets.find(asset => asset.kind === "image" && asset.referencePath === reference.referencePath);
+      const assetBinding = nodes.find(item => item.binding.role === "imageAsset" && item.binding.assetId === (canonicalAsset?.id ?? referenceId))?.binding;
       if (!assetBinding) throw new Error(`视频片段“${segment.name}”引用的图片素材不属于当前分集：${referenceId}`);
-      edges.push({ sourceBinding: assetBinding, sourceHandle: "media", targetBinding: binding, targetHandle: "in" });
+      edges.push({ sourceBinding: assetBinding, sourceHandle: "media", targetBinding: binding, targetHandle: "in", relation: { kind: "imageAssetVideoSegment", projectId: project.id, episodeId: episode.id, assetId: referenceId, videoSegmentId: segment.id } });
     }
   }
   return { nodes, edges };
@@ -764,6 +773,14 @@ async function performDramaCanvasSync(project: DramaCanvasState["project"], epis
     await nextTick();
     signal?.throwIfAborted();
     const removeNodeIds = [...new Set([...foreignNodeIds, ...duplicateNodeIds, ...staleNodeIds])];
+    for (const nodeId of removeNodeIds) {
+      const node = flow.findNode(nodeId);
+      const binding = readDramaCanvasBinding(node?.data);
+      if (binding?.projectId !== project.id || binding.episodeId !== episode.id || binding.role !== "imageAsset"
+        || !binding.assetId?.startsWith("character:") && !binding.assetId?.startsWith("look:")) continue;
+      const reference = resolveDramaReferenceImage(project, binding.assetId);
+      if (reference && project.assets.some(asset => asset.kind === "image" && asset.referencePath === reference.referencePath)) flow.updateNode(nodeId, { deletable: true });
+    }
     if (removeNodeIds.length) flow.removeNodes(removeNodeIds);
     const keepEdgeIds = new Set<string>();
     const processedEdgeKeys = new Set<string>();
@@ -782,7 +799,7 @@ async function performDramaCanvasSync(project: DramaCanvasState["project"], epis
       const sourceNode = flow.findNode(sourceId);
       const targetNode = flow.findNode(targetId);
       if (!sourceNode || !targetNode) continue;
-      const relation = resolveDramaCanvasRelation(sourceNode, targetNode);
+      const relation = spec.relation ?? resolveDramaCanvasRelation(sourceNode, targetNode);
       if (!relation) continue;
       const key = `${sourceId}:${spec.sourceHandle}:${targetId}:${spec.targetHandle}`;
       if (processedEdgeKeys.has(key)) continue;

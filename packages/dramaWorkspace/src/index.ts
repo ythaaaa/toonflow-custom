@@ -14,11 +14,13 @@ export type DramaWorkspaceFiles = {
 export type DramaSeason = { id: string; name: string; episodes: string[] };
 export type DramaEpisode = { id: string; seasonId: string; number: number; title: string; outline: string; scriptVersion: number; scriptPath?: string; draftPath?: string; formalVersionId?: string; characterIds?: string[]; status: DramaStatus; scenes: DramaScene[]; shots: DramaShot[]; videoSegments?: DramaVideoSegment[] };
 export type DramaScene = { id: string; number: number; order?: number; archived?: boolean; sourceScriptVersionId?: string; heading: string; time: string; location: string; interiorExterior?: "内景" | "外景"; dayPart?: "白天" | "夜晚" | "黄昏" | "清晨"; characters: string[]; charactersText: string; description: string; environment?: string; color?: string; layout?: string; prompt?: string; referenceAssetId?: string };
-export type DramaShot = { id: string; number: string; order?: number; archived?: boolean; sceneId: string; characterIds?: string[]; startTime?: string; endTime?: string; description: string; action: string; expression: string; size: string; angle: string; composition?: string; movement: string; dialogue: string; sound: string; duration: number; imagePrompt?: string; videoPrompt?: string; referencePath: string; firstFrameAssetId?: string; lastFrameAssetId?: string; referenceAssetIds?: string[]; aspectRatio?: string; productionStatus?: DramaProductionStatus; reviewStatus?: DramaStatus; status: DramaStatus };
+export type DramaShotReference = { assetId: string; role: string; order: number };
+export type DramaShot = { id: string; number: string; order?: number; archived?: boolean; sceneId: string; characterIds?: string[]; startTime?: string; endTime?: string; description: string; action: string; expression: string; size: string; angle: string; composition?: string; movement: string; dialogue: string; sound: string; duration: number; imagePrompt?: string; videoPrompt?: string; referencePath: string; firstFrameAssetId?: string; lastFrameAssetId?: string; referenceAssetIds?: string[]; shotReferences?: DramaShotReference[]; aspectRatio?: string; productionStatus?: DramaProductionStatus; reviewStatus?: DramaStatus; status: DramaStatus };
 export type DramaVideoSegment = { id: string; name: string; shotIds: string[]; referenceAssetIds: string[] };
 export type DramaCharacterLook = { id: string; name: string; age?: string; appearance?: string; hairstyle?: string; outfit: string; visualFeatures?: string[]; prompt?: string; referencePath?: string; referenceAssetIds?: string[]; archived?: boolean; version: number };
 export type DramaCharacter = { id: string; archived?: boolean; name: string; description: string; appearance: string; age?: string; identity?: string; hairstyle?: string; outfit?: string; visualFeatures?: string[]; prompt?: string; referencePath: string; looks?: DramaCharacterLook[]; version: number };
-export type DramaAsset = { id: string; kind: "scene" | "prop" | "image"; name: string; description: string; referencePath: string; version: number;
+export type DramaAssetImageVersion = { id: string; filePath: string; sourceNodeId: string; role: string; reviewStatus: DramaStatus };
+export type DramaAsset = { id: string; kind: "scene" | "prop" | "image"; name: string; description: string; referencePath: string; version: number; role?: string; reviewStatus?: DramaStatus; sourceNodeId?: string; imageVersions?: DramaAssetImageVersion[];
   generatedBy?: "gptImageSubscription"; modelId?: string; generatedAt?: string; requestedAspectRatio?: string; width?: number; height?: number;
   referenceAssetIds?: string[]; projectId?: string; episodeId?: string; sceneId?: string; shotId?: string; characterId?: string };
 export type DramaScriptMetadata = { title: string; projectName: string; episodeNumber: number; duration: number; aspectRatio: string; narrativePerspective: string; summary: string };
@@ -733,7 +735,8 @@ export async function createShot(files: DramaWorkspaceFiles, project: DramaProje
     description: input.description ?? "", action: input.action ?? "", expression: input.expression ?? "", size: input.size ?? "", angle: input.angle ?? "",
     composition: input.composition ?? "", movement: input.movement ?? "", dialogue: input.dialogue ?? "", sound: input.sound ?? "", duration: input.duration ?? 3,
     imagePrompt: input.imagePrompt ?? "", videoPrompt: input.videoPrompt ?? "", referencePath: input.referencePath ?? "",
-    firstFrameAssetId: input.firstFrameAssetId, lastFrameAssetId: input.lastFrameAssetId, referenceAssetIds: input.referenceAssetIds,
+    firstFrameAssetId: input.firstFrameAssetId, lastFrameAssetId: input.lastFrameAssetId,
+    referenceAssetIds: input.shotReferences?.slice().sort((a, b) => a.order - b.order).map(item => item.assetId) ?? input.referenceAssetIds, shotReferences: input.shotReferences,
     aspectRatio: input.aspectRatio, productionStatus: input.productionStatus ?? "待制作", reviewStatus: input.reviewStatus ?? "草稿", status: input.status ?? "草稿",
   };
   validateShotAssetLinks(project, shot);
@@ -785,6 +788,8 @@ export async function updateShot(files: DramaWorkspaceFiles, project: DramaProje
   if ((startTime && !endTime) || (!startTime && endTime)) throw new Error("镜头开始和结束时间码必须同时提供");
   if (patch.duration !== undefined && (!Number.isFinite(patch.duration) || patch.duration <= 0)) throw new Error("镜头时长必须是正数");
   Object.assign(shot, patch);
+  if (patch.shotReferences) shot.referenceAssetIds = patch.shotReferences.slice().sort((a, b) => a.order - b.order).map(item => item.assetId);
+  else if (patch.referenceAssetIds && shot.shotReferences) shot.shotReferences = shot.shotReferences.filter(item => patch.referenceAssetIds!.includes(item.assetId));
   validateShotAssetLinks(project, shot);
   await saveProjectSnapshot(files, snapshot, manifestPath);
   applyDramaProjectSnapshot(project, snapshot);
@@ -798,13 +803,23 @@ function validateShotAssetLinks(project: DramaProject, shot: DramaShot) {
   }
   const referenceIds = new Set([...project.assets, ...project.characters].map(item => item.id));
   for (const id of shot.referenceAssetIds ?? []) if (!referenceIds.has(id)) throw new Error(`参考素材 ${id} 不属于当前项目`);
+  const seenReferences = new Set<string>();
+  const seenOrders = new Set<number>();
+  for (const reference of shot.shotReferences ?? []) {
+    if (!imageIds.has(reference.assetId) || !shot.referenceAssetIds?.includes(reference.assetId)) throw new Error(`镜头图片引用 ${reference.assetId} 不属于当前项目或未进入参考列表`);
+    if (!reference.role.trim() || !Number.isInteger(reference.order) || reference.order < 1) throw new Error("镜头图片引用缺少有效用途或顺序");
+    if (seenReferences.has(reference.assetId) || seenOrders.has(reference.order)) throw new Error("镜头图片引用的资产或顺序重复");
+    seenReferences.add(reference.assetId);
+    seenOrders.add(reference.order);
+  }
 }
 
 export async function createDramaAsset(files: DramaWorkspaceFiles, project: DramaProject, input: Partial<Omit<DramaAsset, "version" | "projectId" | "generatedBy" | "modelId" | "generatedAt" | "requestedAspectRatio" | "width" | "height">> & Pick<DramaAsset, "kind" | "name">, manifestPath = legacyManifestPath) {
   const snapshot = cloneProject(project);
   const name = input.name.trim();
   if (!name) throw new Error("资产名称不能为空");
-  const existing = snapshot.assets.find(item => item.id === input.id || (item.kind === input.kind && item.name.trim().toLocaleLowerCase() === name.toLocaleLowerCase()
+  const existing = snapshot.assets.find(item => item.id === input.id || (input.kind === "image" && input.referencePath && item.kind === "image" && item.referencePath === input.referencePath)
+    || (item.kind === input.kind && item.name.trim().toLocaleLowerCase() === name.toLocaleLowerCase()
     && item.episodeId === input.episodeId && item.sceneId === input.sceneId && item.shotId === input.shotId && item.characterId === input.characterId));
   if (existing) {
     if (input.id && existing.id !== input.id) throw new Error("同名同关联资产已使用其他稳定 ID，请查询后使用 updateDramaAsset 修改");
@@ -824,7 +839,7 @@ export async function createDramaAsset(files: DramaWorkspaceFiles, project: Dram
   return asset;
 }
 
-export async function updateDramaAsset(files: DramaWorkspaceFiles, project: DramaProject, assetId: string, patch: Partial<Pick<DramaAsset, "name" | "description" | "referencePath" | "referenceAssetIds" | "episodeId" | "sceneId" | "shotId" | "characterId">>, manifestPath = legacyManifestPath) {
+export async function updateDramaAsset(files: DramaWorkspaceFiles, project: DramaProject, assetId: string, patch: Partial<Pick<DramaAsset, "name" | "description" | "referencePath" | "referenceAssetIds" | "episodeId" | "sceneId" | "shotId" | "characterId" | "role" | "reviewStatus" | "sourceNodeId">>, manifestPath = legacyManifestPath) {
   const snapshot = cloneProject(project);
   const asset = snapshot.assets.find(item => item.id === assetId);
   if (!asset || (asset.projectId && asset.projectId !== project.id)) throw new Error("目标资产不存在或不属于指定项目");
@@ -846,6 +861,14 @@ export async function updateDramaAsset(files: DramaWorkspaceFiles, project: Dram
 
 function validateDramaAssetLinks(project: DramaProject, asset: DramaAsset) {
   if (asset.projectId && asset.projectId !== project.id) throw new Error("资产 projectId 必须与当前项目一致");
+  if (asset.imageVersions) {
+    if (asset.kind !== "image" || !asset.imageVersions.length || asset.imageVersions.at(-1)?.filePath !== asset.referencePath) throw new Error("图片版本必须属于图片资产，且最后一版路径与当前引用路径一致");
+    const ids = new Set(asset.imageVersions.map(item => item.id));
+    const paths = new Set(asset.imageVersions.map(item => item.filePath));
+    if (ids.size !== asset.imageVersions.length || paths.size !== asset.imageVersions.length
+      || asset.imageVersions.some(item => !item.sourceNodeId || !item.role.trim())) throw new Error("图片版本 ID、路径或用途无效或重复");
+    if (asset.sourceNodeId && asset.imageVersions.at(-1)?.sourceNodeId !== asset.sourceNodeId) throw new Error("当前图片来源节点与最新版本不一致");
+  }
   const episode = asset.episodeId ? project.episodes.find(item => item.id === asset.episodeId) : undefined;
   if (asset.episodeId && !episode) throw new Error("资产分集关联必须使用当前项目中的分集 ID");
   const scenes = (episode ? [episode] : project.episodes).flatMap(item => item.scenes.filter(scene => !scene.archived).map(scene => ({ episode: item, scene })));

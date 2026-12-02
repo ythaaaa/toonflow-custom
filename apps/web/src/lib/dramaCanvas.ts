@@ -14,6 +14,7 @@ export type DramaCanvasBinding = {
   sceneId?: string;
   shotId?: string;
   assetId?: string;
+  imageVersionId?: string;
   videoSegmentId?: string;
   order?: number;
 };
