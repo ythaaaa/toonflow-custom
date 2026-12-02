@@ -48,8 +48,12 @@ foreach ($groupName in $groupNames) {
 if (@($groupToolList | Sort-Object -Unique).Count -ne $groupToolList.Count) {
   throw "一个 MCP 工具只能归属一个权限组"
 }
-if (@($manifest.permissionGroups.creatorApproval).Count -gt 0 -or @($manifest.permissionGroups.mediaGeneration).Count -gt 0) {
-  throw "阶段2不开放创作者审批或媒体生成工具权限"
+if (@($manifest.permissionGroups.creatorApproval).Count -gt 0) {
+  throw "MCP 白名单不得开放创作者审批权限"
+}
+$allowedMediaGenerationTools = @("nativeGptImage")
+if (@(Compare-Object -ReferenceObject $allowedMediaGenerationTools -DifferenceObject @($manifest.permissionGroups.mediaGeneration | Sort-Object)).Count -gt 0) {
+  throw "mediaGeneration 仅能开放受限工具 nativeGptImage"
 }
 if (@($manifest.permissionGroups.reviewSubmission).Count -ne 1 -or $manifest.permissionGroups.reviewSubmission[0] -ne "submitDramaReview") {
   throw "reviewSubmission 仅能开放 submitDramaReview"

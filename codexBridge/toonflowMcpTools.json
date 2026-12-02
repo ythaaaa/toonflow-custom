@@ -58,7 +58,9 @@
       "submitDramaReview"
     ],
     "creatorApproval": [],
-    "mediaGeneration": []
+    "mediaGeneration": [
+      "nativeGptImage"
+    ]
   },
   "enabledTools": [
     "getAppState",
@@ -109,6 +111,7 @@
     "createVideoSegment",
     "updateVideoSegment",
     "applyDramaBatch",
-    "submitDramaReview"
+    "submitDramaReview",
+    "nativeGptImage"
   ]
 }
