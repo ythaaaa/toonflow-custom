@@ -24,3 +24,17 @@
 `npx skills add` 从仓库默认分支安装当前版本；如果需要可重复的精确版本，应先检查上游提交并将依赖仓库固定到经审核的 commit。公司电脑只需更新 Pipeline Skill 时运行 `scripts\syncToonflowScriptPipeline.ps1`；脚本会检查上述 14 个目录是否已有 `SKILL.md`，不会替换或升级这些依赖 Skill。
 
 官方 Codex 用户级 Skill 目录为 `~/.agents/skills/`。脚本默认写入 `%USERPROFILE%\.agents\skills\toonflow-script-pipeline`，如公司电脑使用不同目录，可在运行前设置 `TOONFLOW_CODEX_SKILLS_DIR`。
+
+## 跨电脑迁移 MCP 工具白名单
+
+`codexBridge/toonflowMcpTools.json` 是受版本控制的 Toonflow 工具名称清单，不含 Codex 服务命令、容器名、runtime 文件路径或认证信息。每台电脑仍须先在 Toonflow 设置中建立自己的 `toonflow` MCP 服务项，再运行 `scripts/updateToonflowCodexMcp.ps1`：
+
+```powershell
+.\scripts\updateToonflowCodexMcp.ps1 -WhatIf
+.\scripts\updateToonflowCodexMcp.ps1
+codex mcp get toonflow
+```
+
+脚本只维护当前用户 Codex 配置中的 `[mcp_servers.toonflow].enabled_tools`，保留本机 stdio `command`、`args` 和其他服务；会拒绝通配符、重复服务表、多行数组和配置符号链接。`-WhatIf` 不写入；实际变更前保留带时间戳的配置备份；清单一致时重复执行不会再次写入或备份。脚本不重启 Codex，也不会使当前会话热加载新工具。工具发现的最终验收需在桌面可用时手动重新启动 Codex 并检查工具列表。
+
+新电脑若尚无 `[mcp_servers.toonflow]`，先从 Toonflow 设置建立本机 MCP 配置；脚本有意不猜测本机命令、容器和 runtime 路径。不要把开发机的 `config.toml`、MCP runtime JSON、OAuth Token、Cookie 或 `.env` 复制到其他电脑或 GitHub。
