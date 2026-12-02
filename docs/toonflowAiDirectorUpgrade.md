@@ -17,6 +17,9 @@
 在家中 Toonflow 部署目录打开 PowerShell：
 
 ```powershell
+git status --short --branch
+git branch --show-current
+git rev-parse HEAD
 docker compose ps
 $containerId = docker compose ps -q toonflow
 if (-not $containerId) { throw "未找到 toonflow 容器；先确认 Compose 项目和服务名" }
@@ -50,13 +53,19 @@ docker cp "${containerId}:/app/data" (Join-Path $backupDirectory 'data')
 
 ## 3. 准备批准版本，不覆盖旧工作区
 
-先在 GitHub 确认本地检查点已由创作者审阅并发布。家中电脑保留原部署目录不动，在新的并行目录检出已批准 commit；不要对原目录运行 `git reset --hard`、`git clean` 或直接覆盖本机 Compose/配置文件。
+先在 GitHub 确认目标发布版本已到达 `master`。家中电脑保留原部署目录不动，在新的并行目录拉取最新 `master`；不要对原目录运行 `git reset --hard`、`git clean` 或直接覆盖本机 Compose/配置文件。
 
 ```powershell
 git clone https://github.com/ythaaaa/toonflow-custom.git toonflow-upgrade
 Set-Location toonflow-upgrade
-git checkout <创作者批准的 commit>
+git fetch origin master
+git switch master
+git pull --ff-only origin master
+git status --short --branch
+git rev-parse HEAD
 ```
+
+核对 `git rev-parse HEAD` 与发布报告中的远程 `master` 检查点一致后再继续。若克隆后的工作区异常或实际提交不符，停止部署并保留原目录。
 
 如果家中 Compose 项目已有不同名称或 `/app/data` 卷名，先依据第1步核对。当前仓库 Compose 固定使用 `toonflow_toonflowData`；同名时可直接复用。卷名不同时，在私人部署目录准备一个不提交 Git 的 `composeHome.yaml`，仅把 `toonflowData` 声明为指向旧卷的 external volume，例如：
 
@@ -71,21 +80,20 @@ volumes:
 
 ## 4. 使用旧卷启动新版本
 
-使用新检出的源码和原有数据卷构建并启动。实际命令要带上家中原有的生产 override；卷名不同时再加 `composeHome.yaml`：
+使用新检出的源码和原有数据卷构建并启动。如果旧部署有私人 `compose.production.override.yaml` 或 `.env`，先备份并检查，再仅复制到这个新检出目录中供本机部署使用；不要提交这些本机文件。如果不存在生产 override，就只使用 `compose.yaml`。卷名不同时，先按上一步准备不入库的 `composeHome.yaml`。
 
 ```powershell
-docker compose -f compose.yaml -f compose.production.override.yaml build toonflow
-docker compose -f compose.yaml -f compose.production.override.yaml up -d toonflow
+$composeFiles = @("-f", "compose.yaml")
+foreach ($override in @("compose.production.override.yaml", "composeHome.yaml")) {
+  if (Test-Path -LiteralPath $override -PathType Leaf) { $composeFiles += @("-f", $override) }
+}
+docker compose @composeFiles build toonflow
+if ($LASTEXITCODE -ne 0) { throw "Toonflow 镜像构建失败；保留旧容器、旧镜像和数据卷" }
+docker compose @composeFiles up -d toonflow
+if ($LASTEXITCODE -ne 0) { throw "Toonflow 启动失败；保留数据卷和旧镜像并停止后续验收" }
 ```
 
-若使用私人卷映射文件：
-
-```powershell
-docker compose -f compose.yaml -f compose.production.override.yaml -f composeHome.yaml build toonflow
-docker compose -f compose.yaml -f compose.production.override.yaml -f composeHome.yaml up -d toonflow
-```
-
-升级过程中不要运行 `down -v`。现有 `scripts/deployProduction.ps1` 会删除旧 Toonflow 镜像并运行全局 dangling image prune，不适合作为保留回退点的首轮升级入口；使用上面的显式构建与启动命令。
+升级过程中不要运行 `down -v`。现有 `scripts/deployProduction.ps1` 会删除旧 Toonflow 镜像并运行全局 dangling image prune，不适合作为保留回退点的首轮升级入口；使用上面的显式构建与启动命令。启动前再次确认 Compose 使用的 `/app/data` 挂载仍指向第1步确认的旧数据卷。
 
 ## 5. 只读验收与 MCP 更新
 
@@ -94,7 +102,7 @@ docker compose -f compose.yaml -f compose.production.override.yaml -f composeHom
 1. 原有项目、分集、Drama 记录和画布可见。
 2. 原图/视频文件数量、路径及抽样哈希与备份一致。
 3. 账号授权仍有效；只确认授权状态，不查看或导出凭证。
-4. Provider、模型、H3 工作流 ID、参数映射与升级前记录一致。
+4. Provider、模型、H3 工作流 ID、参数映射与升级前记录一致；除非授权状态本身无效，不要重新登录或覆盖现有授权。
 5. 日志没有迁移错误、找不到文件或新建空工作区迹象。
 
 Toonflow MCP runtime 地址可能随容器重启改变。启动后在 Toonflow 设置界面查看当前 MCP stdio 配置，再用设置界面的复制/写入能力更新家中 Codex 的本机服务项。接着从仓库运行白名单脚本：
@@ -106,7 +114,9 @@ Set-Location toonflow-upgrade
 codex mcp get toonflow
 ```
 
-脚本只更新当前用户 `config.toml` 里的 `enabled_tools`，保留本机 `command`、`args` 和其他服务配置，并在实际变化时创建备份。Codex 工具重新发现仍需创作者方便时手动重启 Codex Desktop；不要通过强制结束宿主进程实现。
+脚本只更新当前用户 `config.toml` 里的 `enabled_tools`，保留本机 `command`、`args` 和其他服务配置，并在实际变化时创建备份。正常退出并重新启动 Codex Desktop，确认 Toonflow MCP 工具重新发现。新会话先调用 `getAppState`，并核对画布读写工具、Drama 项目/资产/分镜工具以及 `getDramaReviewStatus`、`getDramaNextActions`、`submitDramaReview`。工具发现失败时停止，不用正式项目做替代测试，也不要扩大白名单到全部服务端工具。
+
+在独立测试项目和测试画布中验证：稳定 ID 新建与重复调用去重、提示词/位置修改、合法连线读取、DramaAsset/DramaShot/VideoSegment 写入回读、G1–G4 审核入口及刷新后状态保持。只用合成测试内容；确需测试图片关联时仅使用明确可用于测试的素材，不复制、改写或生成正式素材。不得提交 GPT 生图或 H3 视频任务。确认测试项目与正式项目分离后再做任何写入。
 
 ## 6. 回退
 
