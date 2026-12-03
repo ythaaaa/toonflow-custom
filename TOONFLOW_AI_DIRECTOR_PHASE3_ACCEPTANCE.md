@@ -98,7 +98,7 @@ updateDramaProject, updateEpisode, updateScene, updateShot, updateVideoSegment
 
 ## 8. Git状态与安全
 
-本地分支为 `codex/phase3-native-gpt-image`，基础SHA仍是 `21ffd8befda115bc12df63842a76782de8c32db9`。本地检查点只包括源码、白名单迁移脚本、权限清单、升级文档和本报告；不会推送GitHub。用户目录中的原始仓库保持11项本地修改，本任务未修改该目录。
+本报告记录的阶段3检查点为 `codex/phase3-native-gpt-image` 上的 `251dfba685d655383c7b97d58f0d1d4da02d299e`，基于发布SHA `21ffd8befda115bc12df63842a76782de8c32db9`。本次跨电脑同步只推送该阶段3分支的源码和文档，不合并 `master`；家庭原始仓库中的11项本地修改未纳入该分支。本文所列机器、工作区和节点信息仅是家庭电脑历史验收记录，不能作为公司电脑现状或资源标识。
 
 没有真实GPT生图、H3任务、正式项目改动、数据卷清空或用户素材覆盖。家庭电脑58个媒体文件与此前清点一致。
 
