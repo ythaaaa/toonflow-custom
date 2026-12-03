@@ -1,9 +1,9 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { openDatabase } from "@toonflow/multi-tenant-db";
-import type { AdminDatabase, ListUserOptions, ManagedUser } from "@toonflow/multi-tenant-db";
+import type { AdminDatabase, ListUserOptions, ManagedUser, NativeGptImagePlanPayload, NativeGptImagePlanStatus, NativeGptImageProjectRecord, NativeGptImageQuotaRecord } from "@toonflow/multi-tenant-db";
 
-export type { ListUserOptions, ManagedUser } from "@toonflow/multi-tenant-db";
+export type { ListUserOptions, ManagedUser, NativeGptImagePlanPayload, NativeGptImagePlanRecord, NativeGptImagePlanStatus, NativeGptImageProjectRecord, NativeGptImageQuotaRecord } from "@toonflow/multi-tenant-db";
 
 export const adminAccountSchema = z.string().trim().transform(value => value.normalize("NFKC"))
   .pipe(z.string().min(1).max(64).regex(/^[^\s\u0000-\u001f\u007f]+$/))
@@ -272,6 +272,56 @@ export function createMultiTenant(dataDirectory: string) {
       await db.initialize();
       if (!await db.writeUserSettings(userId, data, expectedRevision)) fail("设置已更新，请重新读取后保存", 409);
       return { settings: data, revision: expectedRevision + 1 };
+    },
+    async initializeNativeGptImage() {
+      const db = await getDatabase(true);
+      if (!db) fail("原生图片数据库尚未初始化", 503);
+      return db.initializeNativeGptImage(randomUUID());
+    },
+    async registerNativeGptImageProject(project: NativeGptImageProjectRecord) {
+      const db = await getDatabase(true);
+      if (!db) fail("原生图片数据库尚未初始化", 503);
+      return db.registerNativeGptImageProject(project);
+    },
+    async getNativeGptImageProject(projectId: string) {
+      const db = await getDatabase(true);
+      if (!db) fail("原生图片数据库尚未初始化", 503);
+      return db.getNativeGptImageProject(projectId);
+    },
+    async createNativeGptImagePlan(payload: NativeGptImagePlanPayload) {
+      const db = await getDatabase(true);
+      if (!db) fail("原生图片数据库尚未初始化", 503);
+      return db.createNativeGptImagePlan(payload);
+    },
+    async getNativeGptImagePlan(planId: string) {
+      const db = await getDatabase(true);
+      if (!db) fail("原生图片数据库尚未初始化", 503);
+      return db.getNativeGptImagePlan(planId);
+    },
+    async getNativeGptImagePlanForNode(projectId: string, nodeId: string) {
+      const db = await getDatabase(true);
+      if (!db) fail("原生图片数据库尚未初始化", 503);
+      return db.getNativeGptImagePlanForNode(projectId, nodeId);
+    },
+    async approveNativeGptImagePlan(planId: string, bindingHash: string, approvedBy: string, now: number, expiresAt: number) {
+      const db = await getDatabase(true);
+      if (!db) fail("原生图片数据库尚未初始化", 503);
+      return db.approveNativeGptImagePlan(planId, bindingHash, approvedBy, now, expiresAt);
+    },
+    async claimNativeGptImagePlan(planId: string, bindingHash: string, now: number, maxSuccessful: number) {
+      const db = await getDatabase(true);
+      if (!db) fail("原生图片数据库尚未初始化", 503);
+      return db.claimNativeGptImagePlan(planId, bindingHash, now, maxSuccessful);
+    },
+    async transitionNativeGptImagePlan(planId: string, status: NativeGptImagePlanStatus, now: number, details?: { upstreamTaskId?: string; outputPath?: string }) {
+      const db = await getDatabase(true);
+      if (!db) fail("原生图片数据库尚未初始化", 503);
+      return db.transitionNativeGptImagePlan(planId, status, now, details);
+    },
+    async getNativeGptImageQuota(): Promise<NativeGptImageQuotaRecord> {
+      const db = await getDatabase(true);
+      if (!db) fail("原生图片数据库尚未初始化", 503);
+      return db.getNativeGptImageQuota();
     },
     async logoutWeb(token: string) {
       if (!/^[a-f0-9]{64}$/.test(token)) return;

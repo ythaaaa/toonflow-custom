@@ -3,7 +3,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import type { Application, Request, Response } from "express";
 import { createMultiTenant } from "@toonflow/multi-tenant-auth";
-import type { AuthIdentity, ListUserOptions } from "@toonflow/multi-tenant-auth";
+import type { AuthIdentity, ListUserOptions, NativeGptImagePlanPayload, NativeGptImagePlanStatus, NativeGptImageProjectRecord } from "@toonflow/multi-tenant-auth";
 import { createSourceMapping } from "@toonflow/multi-tenant-source-mapping";
 import type { SourceMapping } from "@toonflow/multi-tenant-source-mapping/config";
 import conf from "@/utils/conf";
@@ -117,6 +117,7 @@ export async function login(req: Request, res: Response, userName: string, passw
   assertControlRequest(req);
   const token = await accessControl(() => control.login(userName, password));
   res.cookie("toonflowAdminSession", token, cookieOptions(req, "/api/multiTenant"));
+  res.cookie("toonflowCreatorApprovalSession", token, { ...cookieOptions(req, "/"), maxAge: 8 * 60 * 60 * 1000 });
   return { token, enabled: isEnabled() };
 }
 
@@ -127,6 +128,64 @@ export async function authorize(req: Request) {
   await accessControl(() => control.authorize(value.startsWith("Bearer ") ? value.slice(7) : cookie(req, "toonflowAdminSession")));
 }
 
+export async function authorizeCreator(req: Request) {
+  if (req.res?.locals.multiTenantWeb === true) {
+    const identity = await authenticateWeb(req);
+    if (!identity) throw Object.assign(new Error("请先登录 Toonflow 创作者账号"), { status: 401 });
+    return identity;
+  }
+  assertControlRequest(req);
+  if (authenticateHost(req)) {
+    const identity = await accessControl(() => control.getAdminIdentity());
+    if (!identity) throw Object.assign(new Error("当前宿主会话没有创作者身份"), { status: 401 });
+    return identity;
+  }
+  await accessControl(() => control.authorize(cookie(req, "toonflowCreatorApprovalSession")));
+  const identity = await accessControl(() => control.getAdminIdentity());
+  if (!identity) throw Object.assign(new Error("请先登录创作者管理会话"), { status: 401 });
+  return identity;
+}
+
+export async function initializeNativeGptImage() {
+  return accessControl(() => control.initializeNativeGptImage());
+}
+
+export async function registerNativeGptImageProject(project: NativeGptImageProjectRecord) {
+  return accessControl(() => control.registerNativeGptImageProject(project));
+}
+
+export async function getNativeGptImageProject(projectId: string) {
+  return accessControl(() => control.getNativeGptImageProject(projectId));
+}
+
+export async function createNativeGptImagePlan(payload: NativeGptImagePlanPayload) {
+  return accessControl(() => control.createNativeGptImagePlan(payload));
+}
+
+export async function getNativeGptImagePlan(planId: string) {
+  return accessControl(() => control.getNativeGptImagePlan(planId));
+}
+
+export async function getNativeGptImagePlanForNode(projectId: string, nodeId: string) {
+  return accessControl(() => control.getNativeGptImagePlanForNode(projectId, nodeId));
+}
+
+export async function approveNativeGptImagePlan(planId: string, bindingHash: string, approvedBy: string, now: number, expiresAt: number) {
+  return accessControl(() => control.approveNativeGptImagePlan(planId, bindingHash, approvedBy, now, expiresAt));
+}
+
+export async function claimNativeGptImagePlan(planId: string, bindingHash: string, now: number, maxSuccessful: number) {
+  return accessControl(() => control.claimNativeGptImagePlan(planId, bindingHash, now, maxSuccessful));
+}
+
+export async function transitionNativeGptImagePlan(planId: string, status: NativeGptImagePlanStatus, now: number, details?: { upstreamTaskId?: string; outputPath?: string }) {
+  return accessControl(() => control.transitionNativeGptImagePlan(planId, status, now, details));
+}
+
+export async function getNativeGptImageQuota() {
+  return accessControl(() => control.getNativeGptImageQuota());
+}
+
 export async function logout(req: Request, res: Response) {
   assertControlRequest(req);
   const value = req.get("authorization") ?? "";
@@ -134,6 +193,7 @@ export async function logout(req: Request, res: Response) {
   const host = hostClients.get(req.app);
   if (authenticateHost(req) && host) host.token = randomBytes(32).toString("hex");
   res.clearCookie("toonflowAdminSession", cookieOptions(req, "/api/multiTenant"));
+  res.clearCookie("toonflowCreatorApprovalSession", cookieOptions(req, "/"));
   res.clearCookie("toonflowHostSession", cookieOptions(req, "/"));
   return { enabled: isEnabled() };
 }

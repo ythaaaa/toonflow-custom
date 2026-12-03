@@ -12,6 +12,8 @@ COPY . .
 RUN --mount=type=cache,target=/root/.bun/install/cache \
     bun install --frozen-lockfile
 
+RUN bun run --cwd apps/server routes
+
 RUN bun run build:server \
     && mkdir -p data/workspaces/myProject \
     && chown -R bun:bun build data

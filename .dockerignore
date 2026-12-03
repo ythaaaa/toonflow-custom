@@ -15,6 +15,10 @@ coverage
 .playwright-mcp
 playwright-report
 test-results
+TOONFLOW_HOME_PC_UPGRADE_ACCEPTANCE.md
+TOONFLOW_AI_DIRECTOR_PHASE3_ACCEPTANCE.md
+TOONFLOW_PHASE3_HOME_CONTINUATION_REPORT.md
+TOONFLOW_PHASE3_SECURITY_HARDENING_REPORT.md
 packages/startup/assets/macX64
 packages/startup/assets/macArm64
 apps/updateServer/public

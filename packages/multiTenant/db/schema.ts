@@ -1,5 +1,5 @@
-import { bigint, boolean, index as mysqlIndex, int, json, mysqlEnum, mysqlTable, primaryKey as mysqlPrimaryKey, varchar } from "drizzle-orm/mysql-core";
-import { index as sqliteIndex, integer, primaryKey as sqlitePrimaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { bigint, boolean, index as mysqlIndex, int, json, mysqlEnum, mysqlTable, primaryKey as mysqlPrimaryKey, uniqueIndex as mysqlUniqueIndex, varchar } from "drizzle-orm/mysql-core";
+import { index as sqliteIndex, integer, primaryKey as sqlitePrimaryKey, sqliteTable, text, uniqueIndex as sqliteUniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const sqliteAdmin = sqliteTable("multiTenantAdmin", {
   id: integer("id").primaryKey(),
@@ -145,6 +145,92 @@ export const mysqlBillingLedger = mysqlTable("multiTenantBillingLedger", {
   updatedAt: bigint("updatedAt", { mode: "number" }).notNull(),
 }, table => [mysqlIndex("multiTenantBillingLedgerUserCreatedAt").on(table.userId, table.createdAt)]);
 
+export const sqliteNativeGptImageEnvironment = sqliteTable("nativeGptImageEnvironment", {
+  id: integer("id").primaryKey(), environmentId: text("environmentId").notNull(),
+});
+export const mysqlNativeGptImageEnvironment = mysqlTable("nativeGptImageEnvironment", {
+  id: int("id").primaryKey(), environmentId: varchar("environmentId", { length: 36 }).notNull(),
+});
+export const sqliteNativeGptImageProject = sqliteTable("nativeGptImageProject", {
+  projectId: text("projectId").primaryKey(), environmentId: text("environmentId").notNull(),
+  directoryHash: text("directoryHash").notNull(), ownerUserId: text("ownerUserId").notNull(), createdAt: integer("createdAt").notNull(),
+});
+export const mysqlNativeGptImageProject = mysqlTable("nativeGptImageProject", {
+  projectId: varchar("projectId", { length: 256 }).primaryKey(), environmentId: varchar("environmentId", { length: 36 }).notNull(),
+  directoryHash: varchar("directoryHash", { length: 64 }).notNull(), ownerUserId: varchar("ownerUserId", { length: 255 }).notNull(), createdAt: bigint("createdAt", { mode: "number" }).notNull(),
+});
+export const sqliteNativeGptImagePlan = sqliteTable("nativeGptImagePlan", {
+  planId: text("planId").primaryKey(), projectId: text("projectId").notNull(), nodeId: text("nodeId").notNull(),
+  payload: text("payload", { mode: "json" }).$type<NativeGptImagePlanPayload>().notNull(),
+  status: text("status", { enum: ["PREPARED", "APPROVED", "EXECUTING", "SUBMITTED", "SUCCEEDED", "FAILED", "UNKNOWN", "CANCELLED"] }).notNull(),
+  upstreamTaskId: text("upstreamTaskId"), outputPath: text("outputPath"), updatedAt: integer("updatedAt").notNull(),
+}, table => [sqliteUniqueIndex("nativeGptImagePlanProjectNode").on(table.projectId, table.nodeId)]);
+export const mysqlNativeGptImagePlan = mysqlTable("nativeGptImagePlan", {
+  planId: varchar("planId", { length: 36 }).primaryKey(), projectId: varchar("projectId", { length: 256 }).notNull(), nodeId: varchar("nodeId", { length: 256 }).notNull(),
+  payload: json("payload").$type<NativeGptImagePlanPayload>().notNull(),
+  status: mysqlEnum("status", ["PREPARED", "APPROVED", "EXECUTING", "SUBMITTED", "SUCCEEDED", "FAILED", "UNKNOWN", "CANCELLED"]).notNull(),
+  upstreamTaskId: varchar("upstreamTaskId", { length: 256 }), outputPath: varchar("outputPath", { length: 4096 }), updatedAt: bigint("updatedAt", { mode: "number" }).notNull(),
+}, table => [mysqlUniqueIndex("nativeGptImagePlanProjectNode").on(table.projectId, table.nodeId)]);
+export const sqliteNativeGptImageApproval = sqliteTable("nativeGptImageApproval", {
+  approvalId: text("approvalId").primaryKey(), planId: text("planId").notNull().unique(), bindingHash: text("bindingHash").notNull(),
+  approvedBy: text("approvedBy").notNull(), expiresAt: integer("expiresAt").notNull(), consumedAt: integer("consumedAt"), revokedAt: integer("revokedAt"),
+});
+export const mysqlNativeGptImageApproval = mysqlTable("nativeGptImageApproval", {
+  approvalId: varchar("approvalId", { length: 36 }).primaryKey(), planId: varchar("planId", { length: 36 }).notNull().unique(), bindingHash: varchar("bindingHash", { length: 64 }).notNull(),
+  approvedBy: varchar("approvedBy", { length: 255 }).notNull(), expiresAt: bigint("expiresAt", { mode: "number" }).notNull(), consumedAt: bigint("consumedAt", { mode: "number" }), revokedAt: bigint("revokedAt", { mode: "number" }),
+});
+export const sqliteNativeGptImageQuota = sqliteTable("nativeGptImageQuota", {
+  id: integer("id").primaryKey(), successfulCount: integer("successfulCount").notNull().default(0), activePlanId: text("activePlanId"),
+});
+export const mysqlNativeGptImageQuota = mysqlTable("nativeGptImageQuota", {
+  id: int("id").primaryKey(), successfulCount: int("successfulCount").notNull().default(0), activePlanId: varchar("activePlanId", { length: 36 }),
+});
+
+export type NativeGptImagePlanStatus = "PREPARED" | "APPROVED" | "EXECUTING" | "SUBMITTED" | "SUCCEEDED" | "FAILED" | "UNKNOWN" | "CANCELLED";
+export type NativeGptImagePlanPayload = {
+  planId: string;
+  environmentId: string;
+  projectId: string;
+  directory: string;
+  directoryHash: string;
+  canvasId: string;
+  nodeId: string;
+  episodeId: string;
+  assetId: string;
+  imageVersionId: string;
+  assetName: string;
+  role: string;
+  prompt: string;
+  promptHash: string;
+  providerId: string;
+  providerLabel: string;
+  modelId: string;
+  modelLabel: string;
+  count: 1;
+  size: string;
+  ratio: string;
+  quality: string;
+  referenceVersions: string[];
+  bindingHash: string;
+  createdAt: number;
+  expiresAt: number;
+};
+export type NativeGptImagePlanRecord = {
+  payload: NativeGptImagePlanPayload;
+  status: NativeGptImagePlanStatus;
+  upstreamTaskId?: string;
+  outputPath?: string;
+  updatedAt: number;
+};
+export type NativeGptImageProjectRecord = {
+  projectId: string;
+  environmentId: string;
+  directoryHash: string;
+  ownerUserId: string;
+  createdAt: number;
+};
+export type NativeGptImageQuotaRecord = { successfulCount: number; activePlanId: string | null };
+
 export type AdminRecord = typeof sqliteAdmin.$inferSelect;
 export type AdminUpdate = Partial<Omit<AdminRecord, "id" | "userName" | "passwordHash">>;
 export type UserRecord = typeof sqliteUser.$inferSelect;
@@ -190,4 +276,15 @@ export type AdminDatabase = {
   getWebSession(tokenHash: string): Promise<WebSessionRecord | undefined>;
   expireWebSession(tokenHash: string): Promise<void>;
   writeUserSettings(userId: string, settings: Record<string, unknown>, expectedRevision: number): Promise<boolean>;
+  initializeNativeGptImage(environmentId: string): Promise<string>;
+  registerNativeGptImageProject(project: NativeGptImageProjectRecord): Promise<boolean>;
+  getNativeGptImageProject(projectId: string): Promise<NativeGptImageProjectRecord | undefined>;
+  createNativeGptImagePlan(payload: NativeGptImagePlanPayload): Promise<boolean>;
+  getNativeGptImagePlan(planId: string): Promise<NativeGptImagePlanRecord | undefined>;
+  getNativeGptImagePlanForNode(projectId: string, nodeId: string): Promise<NativeGptImagePlanRecord | undefined>;
+  approveNativeGptImagePlan(planId: string, bindingHash: string, approvedBy: string, now: number, expiresAt: number): Promise<boolean>;
+  claimNativeGptImagePlan(planId: string, bindingHash: string, now: number, maxSuccessful: number): Promise<boolean>;
+  transitionNativeGptImagePlan(planId: string, status: NativeGptImagePlanStatus, now: number, details?: { upstreamTaskId?: string; outputPath?: string }): Promise<boolean>;
+  getNativeGptImageQuota(): Promise<NativeGptImageQuotaRecord>;
+  close(): Promise<void>;
 };

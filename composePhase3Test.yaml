@@ -1,0 +1,27 @@
+name: toonflow-phase3-test
+
+services:
+  toonflowPhase3Test:
+    build: .
+    image: toonflow-phase3-test:phase3
+    container_name: toonflow-phase3-test
+    init: true
+    restart: "no"
+    environment:
+      TOONFLOW_NATIVE_GPT_IMAGE_MODE: test
+      TOONFLOW_NATIVE_GPT_IMAGE_MAX_SUCCESSFUL: "1"
+    ports:
+      - "127.0.0.1:3001:3000"
+      - "127.0.0.1:1456:1455"
+    volumes:
+      - phase3TestData:/app/data
+    networks:
+      - phase3TestNetwork
+
+networks:
+  phase3TestNetwork:
+    name: toonflow_phase3_test_network
+
+volumes:
+  phase3TestData:
+    name: toonflow_phase3_test_data

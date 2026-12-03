@@ -1,9 +1,11 @@
 import mysql from "mysql2/promise";
 import { drizzle } from "drizzle-orm/mysql2";
-import { and, asc, count, desc, eq, getTableColumns, sql } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
+import { and, asc, count, desc, eq, getTableColumns, gt, isNull, lt, sql } from "drizzle-orm";
 import { mysqlSchema, varchar } from "drizzle-orm/mysql-core";
-import { mysqlAdmin, mysqlBillingLedger, mysqlModelRouting, mysqlSettings, mysqlSourceMapping, mysqlUser, mysqlWallet, mysqlWebSession } from "./schema";
+import { mysqlAdmin, mysqlBillingLedger, mysqlModelRouting, mysqlNativeGptImageApproval, mysqlNativeGptImageEnvironment, mysqlNativeGptImagePlan, mysqlNativeGptImageProject, mysqlNativeGptImageQuota, mysqlSettings, mysqlSourceMapping, mysqlUser, mysqlWallet, mysqlWebSession } from "./schema";
 import type { AdminDatabase, WalletRecord } from "./schema";
+import type { NativeGptImagePlanPayload, NativeGptImagePlanStatus, NativeGptImageProjectRecord } from "./schema";
 import type { DataSource } from "./index";
 import { maxWalletMicros, validateWalletAmount, walletBalanceOverflow, walletSettlementExceeded, walletStateConflict } from "./billing";
 
@@ -447,5 +449,132 @@ export function connectMysql(config: Extract<DataSource, { provider: "mysql" }>[
         .where(and(eq(mysqlUser.id, userId), eq(mysqlUser.settingsRevision, expectedRevision)));
       return result.affectedRows === 1;
     },
+    async initializeNativeGptImage(environmentId) {
+      await db.execute(sql`CREATE TABLE IF NOT EXISTS nativeGptImageEnvironment (
+        id INT PRIMARY KEY, environmentId VARCHAR(36) NOT NULL
+      ) ENGINE=InnoDB`);
+      await db.execute(sql`CREATE TABLE IF NOT EXISTS nativeGptImageProject (
+        projectId VARCHAR(256) PRIMARY KEY, environmentId VARCHAR(36) NOT NULL, directoryHash VARCHAR(64) NOT NULL,
+        ownerUserId VARCHAR(255) NOT NULL, createdAt BIGINT NOT NULL
+      ) ENGINE=InnoDB`);
+      await db.execute(sql`CREATE TABLE IF NOT EXISTS nativeGptImagePlan (
+        planId VARCHAR(36) PRIMARY KEY, projectId VARCHAR(256) NOT NULL, nodeId VARCHAR(256) NOT NULL,
+        payload JSON NOT NULL, status ENUM('PREPARED','APPROVED','EXECUTING','SUBMITTED','SUCCEEDED','FAILED','UNKNOWN','CANCELLED') NOT NULL,
+        upstreamTaskId VARCHAR(256), outputPath VARCHAR(4096), updatedAt BIGINT NOT NULL,
+        UNIQUE KEY nativeGptImagePlanProjectNode (projectId, nodeId)
+      ) ENGINE=InnoDB`);
+      await db.execute(sql`CREATE TABLE IF NOT EXISTS nativeGptImageApproval (
+        approvalId VARCHAR(36) PRIMARY KEY, planId VARCHAR(36) NOT NULL UNIQUE, bindingHash VARCHAR(64) NOT NULL,
+        approvedBy VARCHAR(255) NOT NULL, expiresAt BIGINT NOT NULL, consumedAt BIGINT, revokedAt BIGINT
+      ) ENGINE=InnoDB`);
+      await db.execute(sql`CREATE TABLE IF NOT EXISTS nativeGptImageQuota (
+        id INT PRIMARY KEY, successfulCount INT NOT NULL DEFAULT 0, activePlanId VARCHAR(36)
+      ) ENGINE=InnoDB`);
+      await db.execute(sql`INSERT IGNORE INTO nativeGptImageEnvironment (id, environmentId) VALUES (1, ${environmentId})`);
+      await db.execute(sql`INSERT IGNORE INTO nativeGptImageQuota (id, successfulCount, activePlanId) VALUES (1, 0, NULL)`);
+      const [environment] = await db.select({ environmentId: mysqlNativeGptImageEnvironment.environmentId })
+        .from(mysqlNativeGptImageEnvironment).where(eq(mysqlNativeGptImageEnvironment.id, 1)).limit(1);
+      if (!environment) throw new Error("原生图片环境身份初始化失败");
+      return environment.environmentId;
+    },
+    async registerNativeGptImageProject(project: NativeGptImageProjectRecord) {
+      return db.transaction(async tx => {
+        const [current] = await tx.select().from(mysqlNativeGptImageProject).where(eq(mysqlNativeGptImageProject.projectId, project.projectId)).limit(1).for("update");
+        if (current) return current.environmentId === project.environmentId && current.directoryHash === project.directoryHash && current.ownerUserId === project.ownerUserId;
+        try { await tx.insert(mysqlNativeGptImageProject).values(project); return true; }
+        catch (error) { if ((error as { code?: string }).code === "ER_DUP_ENTRY") return false; throw error; }
+      });
+    },
+    async getNativeGptImageProject(projectId) {
+      return (await db.select().from(mysqlNativeGptImageProject).where(eq(mysqlNativeGptImageProject.projectId, projectId)).limit(1))[0];
+    },
+    async createNativeGptImagePlan(payload: NativeGptImagePlanPayload) {
+      try {
+        await db.insert(mysqlNativeGptImagePlan).values({ planId: payload.planId, projectId: payload.projectId, nodeId: payload.nodeId,
+          payload, status: "PREPARED", updatedAt: payload.createdAt });
+        return true;
+      } catch (error) { if ((error as { code?: string }).code === "ER_DUP_ENTRY") return false; throw error; }
+    },
+    async getNativeGptImagePlan(planId) {
+      const value = (await db.select().from(mysqlNativeGptImagePlan).where(eq(mysqlNativeGptImagePlan.planId, planId)).limit(1))[0];
+      return value && { payload: value.payload, status: value.status, ...(value.upstreamTaskId ? { upstreamTaskId: value.upstreamTaskId } : {}),
+        ...(value.outputPath ? { outputPath: value.outputPath } : {}), updatedAt: value.updatedAt };
+    },
+    async getNativeGptImagePlanForNode(projectId, nodeId) {
+      const value = (await db.select().from(mysqlNativeGptImagePlan).where(and(eq(mysqlNativeGptImagePlan.projectId, projectId), eq(mysqlNativeGptImagePlan.nodeId, nodeId))).limit(1))[0];
+      return value && { payload: value.payload, status: value.status, ...(value.upstreamTaskId ? { upstreamTaskId: value.upstreamTaskId } : {}),
+        ...(value.outputPath ? { outputPath: value.outputPath } : {}), updatedAt: value.updatedAt };
+    },
+    async approveNativeGptImagePlan(planId, bindingHash, approvedBy, now, expiresAt) {
+      const rejected = Symbol("approvalRejected");
+      try {
+        return await db.transaction(async tx => {
+          const [plan] = await tx.select().from(mysqlNativeGptImagePlan).where(eq(mysqlNativeGptImagePlan.planId, planId)).limit(1).for("update");
+          if (!plan || plan.status !== "PREPARED" || plan.payload.bindingHash !== bindingHash || plan.payload.expiresAt <= now) throw rejected;
+          await tx.insert(mysqlNativeGptImageApproval).values({ approvalId: randomUUID(), planId, bindingHash, approvedBy, expiresAt, consumedAt: null, revokedAt: null });
+          const [changed] = await tx.update(mysqlNativeGptImagePlan).set({ status: "APPROVED", updatedAt: now })
+            .where(and(eq(mysqlNativeGptImagePlan.planId, planId), eq(mysqlNativeGptImagePlan.status, "PREPARED")));
+          if (changed.affectedRows !== 1) throw rejected;
+          return true;
+        });
+      } catch (error) { if (error === rejected || (error as { code?: string }).code === "ER_DUP_ENTRY") return false; throw error; }
+    },
+    async claimNativeGptImagePlan(planId, bindingHash, now, maxSuccessful) {
+      const rejected = Symbol("claimRejected");
+      try {
+        return await db.transaction(async tx => {
+          const [slot] = await tx.update(mysqlNativeGptImageQuota).set({ activePlanId: planId })
+            .where(and(eq(mysqlNativeGptImageQuota.id, 1), isNull(mysqlNativeGptImageQuota.activePlanId), lt(mysqlNativeGptImageQuota.successfulCount, maxSuccessful)));
+          if (slot.affectedRows !== 1) throw rejected;
+          const [plan] = await tx.select().from(mysqlNativeGptImagePlan).where(eq(mysqlNativeGptImagePlan.planId, planId)).limit(1).for("update");
+          if (!plan || plan.status !== "APPROVED" || plan.payload.bindingHash !== bindingHash || plan.payload.expiresAt <= now) throw rejected;
+          const [approval] = await tx.update(mysqlNativeGptImageApproval).set({ consumedAt: now })
+            .where(and(eq(mysqlNativeGptImageApproval.planId, planId), eq(mysqlNativeGptImageApproval.bindingHash, bindingHash),
+              gt(mysqlNativeGptImageApproval.expiresAt, now), isNull(mysqlNativeGptImageApproval.consumedAt), isNull(mysqlNativeGptImageApproval.revokedAt)));
+          if (approval.affectedRows !== 1) throw rejected;
+          const [changed] = await tx.update(mysqlNativeGptImagePlan).set({ status: "EXECUTING", updatedAt: now })
+            .where(and(eq(mysqlNativeGptImagePlan.planId, planId), eq(mysqlNativeGptImagePlan.status, "APPROVED")));
+          if (changed.affectedRows !== 1) throw rejected;
+          return true;
+        });
+      } catch (error) { if (error === rejected) return false; throw error; }
+    },
+    async transitionNativeGptImagePlan(planId, status: NativeGptImagePlanStatus, now, details = {}) {
+      const rejected = Symbol("transitionRejected");
+      try {
+        return await db.transaction(async tx => {
+          const [current] = await tx.select().from(mysqlNativeGptImagePlan).where(eq(mysqlNativeGptImagePlan.planId, planId)).limit(1).for("update");
+          if (!current) throw rejected;
+          if (["SUCCEEDED", "FAILED", "CANCELLED"].includes(current.status)) return current.status === status;
+          const allowed: Record<string, NativeGptImagePlanStatus[]> = {
+            PREPARED: ["CANCELLED"], APPROVED: ["CANCELLED"], EXECUTING: ["SUBMITTED", "UNKNOWN", "SUCCEEDED", "FAILED"],
+            SUBMITTED: ["SUBMITTED", "UNKNOWN", "SUCCEEDED", "FAILED", "CANCELLED"],
+            UNKNOWN: ["SUBMITTED", "UNKNOWN", "SUCCEEDED", "FAILED", "CANCELLED"],
+          };
+          if (!allowed[current.status]?.includes(status)) throw rejected;
+          if (status === "SUCCEEDED") {
+            const [quota] = await tx.update(mysqlNativeGptImageQuota).set({ successfulCount: sql`${mysqlNativeGptImageQuota.successfulCount} + 1`, activePlanId: null })
+              .where(and(eq(mysqlNativeGptImageQuota.id, 1), eq(mysqlNativeGptImageQuota.activePlanId, planId)));
+            if (quota.affectedRows !== 1) throw rejected;
+          } else if (status === "FAILED" || status === "CANCELLED") {
+            await tx.update(mysqlNativeGptImageQuota).set({ activePlanId: null })
+              .where(and(eq(mysqlNativeGptImageQuota.id, 1), eq(mysqlNativeGptImageQuota.activePlanId, planId)));
+            if (status === "CANCELLED") await tx.update(mysqlNativeGptImageApproval).set({ revokedAt: now })
+              .where(and(eq(mysqlNativeGptImageApproval.planId, planId), isNull(mysqlNativeGptImageApproval.consumedAt), isNull(mysqlNativeGptImageApproval.revokedAt)));
+          }
+          const [changed] = await tx.update(mysqlNativeGptImagePlan).set({ status, updatedAt: now,
+            ...(details.upstreamTaskId ? { upstreamTaskId: details.upstreamTaskId } : {}), ...(details.outputPath ? { outputPath: details.outputPath } : {}) })
+            .where(eq(mysqlNativeGptImagePlan.planId, planId));
+          if (changed.affectedRows !== 1) throw rejected;
+          return true;
+        });
+      } catch (error) { if (error === rejected) return false; throw error; }
+    },
+    async getNativeGptImageQuota() {
+      const value = (await db.select().from(mysqlNativeGptImageQuota).where(eq(mysqlNativeGptImageQuota.id, 1)).limit(1))[0];
+      if (!value) throw new Error("原生图片全局限额记录缺失");
+      return { successfulCount: value.successfulCount, activePlanId: value.activePlanId };
+    },
+    async close() { await client.end(); },
   };
 }

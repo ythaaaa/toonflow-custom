@@ -1,8 +1,10 @@
 import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
-import { and, asc, count, desc, eq, getTableColumns, sql } from "drizzle-orm";
-import { sqliteAdmin, sqliteBillingLedger, sqliteModelRouting, sqliteSettings, sqliteSourceMapping, sqliteUser, sqliteWallet, sqliteWebSession } from "./schema";
+import { randomUUID } from "node:crypto";
+import { and, asc, count, desc, eq, getTableColumns, gt, isNull, lt, sql } from "drizzle-orm";
+import { sqliteAdmin, sqliteBillingLedger, sqliteModelRouting, sqliteNativeGptImageApproval, sqliteNativeGptImageEnvironment, sqliteNativeGptImagePlan, sqliteNativeGptImageProject, sqliteNativeGptImageQuota, sqliteSettings, sqliteSourceMapping, sqliteUser, sqliteWallet, sqliteWebSession } from "./schema";
 import type { AdminDatabase } from "./schema";
+import type { NativeGptImagePlanPayload, NativeGptImagePlanStatus, NativeGptImageProjectRecord } from "./schema";
 import { maxWalletMicros, validateWalletAmount, walletBalanceOverflow, walletSettlementExceeded, walletStateConflict } from "./billing";
 
 export function connectSqlite(file: string): AdminDatabase {
@@ -358,5 +360,136 @@ export function connectSqlite(file: string): AdminDatabase {
       return db.update(sqliteUser).set({ settings, settingsRevision: expectedRevision + 1 })
         .where(and(eq(sqliteUser.id, userId), eq(sqliteUser.settingsRevision, expectedRevision))).returning({ id: sqliteUser.id }).get() !== undefined;
     },
+    async initializeNativeGptImage(environmentId) {
+      db.run(sql`CREATE TABLE IF NOT EXISTS "nativeGptImageEnvironment" ("id" INTEGER PRIMARY KEY, "environmentId" TEXT NOT NULL)`);
+      db.run(sql`CREATE TABLE IF NOT EXISTS "nativeGptImageProject" (
+        "projectId" TEXT PRIMARY KEY, "environmentId" TEXT NOT NULL, "directoryHash" TEXT NOT NULL,
+        "ownerUserId" TEXT NOT NULL, "createdAt" INTEGER NOT NULL
+      )`);
+      db.run(sql`CREATE TABLE IF NOT EXISTS "nativeGptImagePlan" (
+        "planId" TEXT PRIMARY KEY, "projectId" TEXT NOT NULL, "nodeId" TEXT NOT NULL, "payload" TEXT NOT NULL,
+        "status" TEXT NOT NULL CHECK ("status" IN ('PREPARED','APPROVED','EXECUTING','SUBMITTED','SUCCEEDED','FAILED','UNKNOWN','CANCELLED')),
+        "upstreamTaskId" TEXT, "outputPath" TEXT, "updatedAt" INTEGER NOT NULL,
+        UNIQUE ("projectId", "nodeId")
+      )`);
+      db.run(sql`CREATE TABLE IF NOT EXISTS "nativeGptImageApproval" (
+        "approvalId" TEXT PRIMARY KEY, "planId" TEXT NOT NULL UNIQUE, "bindingHash" TEXT NOT NULL,
+        "approvedBy" TEXT NOT NULL, "expiresAt" INTEGER NOT NULL, "consumedAt" INTEGER, "revokedAt" INTEGER
+      )`);
+      db.run(sql`CREATE TABLE IF NOT EXISTS "nativeGptImageQuota" (
+        "id" INTEGER PRIMARY KEY, "successfulCount" INTEGER NOT NULL DEFAULT 0, "activePlanId" TEXT
+      )`);
+      const stored = client.transaction(() => {
+        db.insert(sqliteNativeGptImageEnvironment).values({ id: 1, environmentId }).onConflictDoNothing().run();
+        db.insert(sqliteNativeGptImageQuota).values({ id: 1, successfulCount: 0, activePlanId: null }).onConflictDoNothing().run();
+        return db.select({ environmentId: sqliteNativeGptImageEnvironment.environmentId })
+          .from(sqliteNativeGptImageEnvironment).where(eq(sqliteNativeGptImageEnvironment.id, 1)).get()?.environmentId;
+      }).immediate();
+      if (!stored) throw new Error("原生图片环境身份初始化失败");
+      return stored;
+    },
+    async registerNativeGptImageProject(project: NativeGptImageProjectRecord) {
+      return client.transaction(() => {
+        const current = db.select().from(sqliteNativeGptImageProject).where(eq(sqliteNativeGptImageProject.projectId, project.projectId)).get();
+        if (current) return current.environmentId === project.environmentId && current.directoryHash === project.directoryHash && current.ownerUserId === project.ownerUserId;
+        db.insert(sqliteNativeGptImageProject).values(project).run();
+        return true;
+      }).immediate();
+    },
+    async getNativeGptImageProject(projectId) {
+      return db.select().from(sqliteNativeGptImageProject).where(eq(sqliteNativeGptImageProject.projectId, projectId)).get();
+    },
+    async createNativeGptImagePlan(payload: NativeGptImagePlanPayload) {
+      return db.insert(sqliteNativeGptImagePlan).values({ planId: payload.planId, projectId: payload.projectId, nodeId: payload.nodeId,
+        payload, status: "PREPARED", updatedAt: payload.createdAt }).onConflictDoNothing().returning({ planId: sqliteNativeGptImagePlan.planId }).get() !== undefined;
+    },
+    async getNativeGptImagePlan(planId) {
+      const value = db.select().from(sqliteNativeGptImagePlan).where(eq(sqliteNativeGptImagePlan.planId, planId)).get();
+      return value && { payload: value.payload, status: value.status, ...(value.upstreamTaskId ? { upstreamTaskId: value.upstreamTaskId } : {}),
+        ...(value.outputPath ? { outputPath: value.outputPath } : {}), updatedAt: value.updatedAt };
+    },
+    async getNativeGptImagePlanForNode(projectId, nodeId) {
+      const value = db.select().from(sqliteNativeGptImagePlan).where(and(eq(sqliteNativeGptImagePlan.projectId, projectId), eq(sqliteNativeGptImagePlan.nodeId, nodeId))).get();
+      return value && { payload: value.payload, status: value.status, ...(value.upstreamTaskId ? { upstreamTaskId: value.upstreamTaskId } : {}),
+        ...(value.outputPath ? { outputPath: value.outputPath } : {}), updatedAt: value.updatedAt };
+    },
+    async approveNativeGptImagePlan(planId, bindingHash, approvedBy, now, expiresAt) {
+      const rejected = Symbol("approvalRejected");
+      try {
+        return client.transaction(() => {
+          const plan = db.select().from(sqliteNativeGptImagePlan).where(eq(sqliteNativeGptImagePlan.planId, planId)).get();
+          if (!plan || plan.status !== "PREPARED" || plan.payload.bindingHash !== bindingHash || plan.payload.expiresAt <= now) throw rejected;
+          const inserted = db.insert(sqliteNativeGptImageApproval).values({ approvalId: randomUUID(), planId, bindingHash, approvedBy, expiresAt, consumedAt: null, revokedAt: null })
+            .onConflictDoNothing().returning({ approvalId: sqliteNativeGptImageApproval.approvalId }).get();
+          if (!inserted) throw rejected;
+          const changed = db.update(sqliteNativeGptImagePlan).set({ status: "APPROVED", updatedAt: now })
+            .where(and(eq(sqliteNativeGptImagePlan.planId, planId), eq(sqliteNativeGptImagePlan.status, "PREPARED")))
+            .returning({ planId: sqliteNativeGptImagePlan.planId }).get();
+          if (!changed) throw rejected;
+          return true;
+        }).immediate();
+      } catch (error) { if (error === rejected) return false; throw error; }
+    },
+    async claimNativeGptImagePlan(planId, bindingHash, now, maxSuccessful) {
+      const rejected = Symbol("claimRejected");
+      try {
+        return client.transaction(() => {
+          const quota = db.update(sqliteNativeGptImageQuota).set({ activePlanId: planId })
+            .where(and(eq(sqliteNativeGptImageQuota.id, 1), isNull(sqliteNativeGptImageQuota.activePlanId), lt(sqliteNativeGptImageQuota.successfulCount, maxSuccessful)))
+            .returning({ id: sqliteNativeGptImageQuota.id }).get();
+          if (!quota) throw rejected;
+          const plan = db.select().from(sqliteNativeGptImagePlan).where(eq(sqliteNativeGptImagePlan.planId, planId)).get();
+          if (!plan || plan.status !== "APPROVED" || plan.payload.bindingHash !== bindingHash || plan.payload.expiresAt <= now) throw rejected;
+          const approval = db.update(sqliteNativeGptImageApproval).set({ consumedAt: now })
+            .where(and(eq(sqliteNativeGptImageApproval.planId, planId), eq(sqliteNativeGptImageApproval.bindingHash, bindingHash),
+              gt(sqliteNativeGptImageApproval.expiresAt, now), isNull(sqliteNativeGptImageApproval.consumedAt), isNull(sqliteNativeGptImageApproval.revokedAt)))
+            .returning({ approvalId: sqliteNativeGptImageApproval.approvalId }).get();
+          if (!approval) throw rejected;
+          const changed = db.update(sqliteNativeGptImagePlan).set({ status: "EXECUTING", updatedAt: now })
+            .where(and(eq(sqliteNativeGptImagePlan.planId, planId), eq(sqliteNativeGptImagePlan.status, "APPROVED")))
+            .returning({ planId: sqliteNativeGptImagePlan.planId }).get();
+          if (!changed) throw rejected;
+          return true;
+        }).immediate();
+      } catch (error) { if (error === rejected) return false; throw error; }
+    },
+    async transitionNativeGptImagePlan(planId, status: NativeGptImagePlanStatus, now, details = {}) {
+      const rejected = Symbol("transitionRejected");
+      try {
+        return client.transaction(() => {
+          const current = db.select().from(sqliteNativeGptImagePlan).where(eq(sqliteNativeGptImagePlan.planId, planId)).get();
+          if (!current) throw rejected;
+          if (["SUCCEEDED", "FAILED", "CANCELLED"].includes(current.status)) return current.status === status;
+          const allowed: Record<string, NativeGptImagePlanStatus[]> = {
+            PREPARED: ["CANCELLED"], APPROVED: ["CANCELLED"], EXECUTING: ["SUBMITTED", "UNKNOWN", "SUCCEEDED", "FAILED"],
+            SUBMITTED: ["SUBMITTED", "UNKNOWN", "SUCCEEDED", "FAILED", "CANCELLED"],
+            UNKNOWN: ["SUBMITTED", "UNKNOWN", "SUCCEEDED", "FAILED", "CANCELLED"],
+          };
+          if (!allowed[current.status]?.includes(status)) throw rejected;
+          if (status === "SUCCEEDED") {
+            const quota = db.update(sqliteNativeGptImageQuota).set({ successfulCount: sql`${sqliteNativeGptImageQuota.successfulCount} + 1`, activePlanId: null })
+              .where(and(eq(sqliteNativeGptImageQuota.id, 1), eq(sqliteNativeGptImageQuota.activePlanId, planId)))
+              .returning({ id: sqliteNativeGptImageQuota.id }).get();
+            if (!quota) throw rejected;
+          } else if (status === "FAILED" || status === "CANCELLED") {
+            db.update(sqliteNativeGptImageQuota).set({ activePlanId: null })
+              .where(and(eq(sqliteNativeGptImageQuota.id, 1), eq(sqliteNativeGptImageQuota.activePlanId, planId))).run();
+            if (status === "CANCELLED") db.update(sqliteNativeGptImageApproval).set({ revokedAt: now })
+              .where(and(eq(sqliteNativeGptImageApproval.planId, planId), isNull(sqliteNativeGptImageApproval.consumedAt), isNull(sqliteNativeGptImageApproval.revokedAt))).run();
+          }
+          const changed = db.update(sqliteNativeGptImagePlan).set({ status, updatedAt: now,
+            ...(details.upstreamTaskId ? { upstreamTaskId: details.upstreamTaskId } : {}), ...(details.outputPath ? { outputPath: details.outputPath } : {}) })
+            .where(eq(sqliteNativeGptImagePlan.planId, planId)).returning({ planId: sqliteNativeGptImagePlan.planId }).get();
+          if (!changed) throw rejected;
+          return true;
+        }).immediate();
+      } catch (error) { if (error === rejected) return false; throw error; }
+    },
+    async getNativeGptImageQuota() {
+      const value = db.select().from(sqliteNativeGptImageQuota).where(eq(sqliteNativeGptImageQuota.id, 1)).get();
+      if (!value) throw new Error("原生图片全局限额记录缺失");
+      return { successfulCount: value.successfulCount, activePlanId: value.activePlanId };
+    },
+    async close() { client.close(); },
   };
 }

@@ -22,6 +22,8 @@ import { isLocalHostRequest, isLocalWorkspaceRequest } from "@/utils/workspace";
 import { isWithin, lockWorkspaceFiles, protectWorkspaceRoot, renameWorkspaceFile, removeWorkspaceFile, resolveWorkspacePath, writeWorkspaceFile } from "@/utils/workspace/files";
 import { getRuntimePlatform } from "@/lib/platform";
 import { thinkingLevels } from "@/lib/modelReasoning";
+import type { NativeGptImagePlanPayload } from "@toonflow/multi-tenant-auth";
+import * as nativeGptImage from "@/utils/nativeGptImage";
 import {
   createCharacter as createDramaCharacter, createCharacterLook as createDramaCharacterLook,
   createDramaAsset, createDramaAssetImageVersion, createDramaProject, createEpisode as createDramaEpisode, createScene as createDramaScene,
@@ -36,38 +38,10 @@ import {
 const targetSchema = z.strictObject({ connectionId: z.uuid().optional(), directory: z.string().min(1).max(4096).optional(), canvasId: z.string().min(1).max(256).optional() });
 const requestSchema = z.strictObject({ target: targetSchema.optional(), args: z.record(z.string(), z.unknown()) });
 const localMcpRequest = new AsyncLocalStorage<boolean>();
-type NativeGptImagePlan = {
-  planId: string;
-  connectionId: string;
-  directory: string;
-  canvasId: string;
-  nodeId: string;
-  projectId: string;
-  episodeId: string;
-  assetId: string;
-  imageVersionId: string;
-  assetName: string;
-  role: string;
-  prompt: string;
-  promptHash: string;
-  providerId: string;
-  providerLabel: string;
-  modelId: string;
-  modelLabel: string;
-  size: string;
-  ratio: string;
-  quality: string;
-  status: "prepared" | "submitting" | "submitted" | "unknown" | "failed" | "succeeded";
-  createdAt: number;
-  expiresAt: number;
-  outputPath?: string;
-};
-const nativeGptImagePlans = new Map<string, NativeGptImagePlan>();
 const nativeGptImageRatioSizes: Record<string, readonly string[]> = {
   auto: ["auto"], "1:1": ["1024x1024", "2048x2048"],
   "16:9": ["1536x864", "3072x1728"], "9:16": ["864x1536", "1728x3072"],
 };
-const nativeGptImagePlanning = new Set<string>();
 
 function recordValue(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -84,20 +58,14 @@ function canvasOperationArgs(name: string, args: Record<string, unknown>) {
   return operation.parameters.parse(args);
 }
 
-function nativeGptImagePreview(plan: NativeGptImagePlan) {
+function nativeGptImagePreview(plan: NativeGptImagePlanPayload, status: string, deduplicated?: boolean) {
   return {
     planId: plan.planId, nodeId: plan.nodeId, projectId: plan.projectId, episodeId: plan.episodeId, assetId: plan.assetId,
     prompt: plan.prompt, providerId: plan.providerId, provider: plan.providerLabel, modelId: plan.modelId, model: plan.modelLabel,
-    ratio: plan.ratio, size: plan.size, quality: plan.quality, count: 1, status: plan.status,
+    ratio: plan.ratio, size: plan.size, quality: plan.quality, count: plan.count, status, ...(deduplicated ? { deduplicated: true } : {}),
     expiresAt: plan.expiresAt,
     quotaNotice: "此操作提交 1 张 GPT 会员生图任务，可能占用会员计划额度或受到使用限额影响。",
   };
-}
-
-function isNativeGptImageTestProject(directory: string, projectName: string) {
-  const marker = /(?:测试|验收|隔离|合成|test|acceptance)/i;
-  const workspaceName = directory.split(/[\\/]/).filter(Boolean).at(-1) ?? "";
-  return marker.test(projectName) && marker.test(workspaceName);
 }
 
 export function runInMcpRequest<T>(request: Request, operation: () => T): T {
@@ -250,7 +218,7 @@ async function validateDramaReferencePath(directory: string, path?: string) {
   if (path) await resolveWorkspacePath(directory, path, true);
 }
 
-async function loadDramaProject(directory: string, projectId: string) {
+export async function loadDramaProject(directory: string, projectId: string) {
   const files = dramaFiles(directory);
   const entry = (await listDramaProjectFiles(files)).find(item => item.project.id === projectId);
   if (!entry) throw new Error(`当前工作区不存在项目 ${projectId}`);
@@ -735,7 +703,7 @@ export async function getMcpTools(): Promise<McpTool[]> {
     z.strictObject({ action: z.literal("execute"), planId: z.uuid() }),
     z.strictObject({ action: z.literal("status"), planId: z.uuid() }),
   ]);
-  const nativeGptImageDescription = "受限原生 GPT 会员图片任务。prepare 只读取目标图片节点、会员授权和实时模型能力，并在隔离测试项目登记图片资产草稿；execute 仅在创作者明确批准已展示的完整参数后调用一次；status 复查同一节点，成功后幂等保存图片版本并提交 G2。仅允许 remote-imageGenerationNode、gptImageSubscription、单张图片且没有输入参考连线；不支持视频、删除、审核通过或任意节点函数调用。";
+  const nativeGptImageDescription = "受限原生 GPT 会员图片任务。prepare 只创建隔离测试计划和 DramaAsset 草稿；execute 会在 Toonflow 页面展示服务端读取的完整参数，必须由已认证创作者明确批准后才消费一次性批准并调用原生节点；status 可跨服务重启恢复同一任务并幂等登记图片版本及 G2 待审核。仅允许登记项目、remote-imageGenerationNode、gptImageSubscription、单张图片且没有输入参考连线；服务端测试环境全局只允许成功执行一次。没有批准、审批失效、计划或上游状态未知时拒绝重复执行；不支持视频、删除、审批通过或任意节点函数调用。";
   tools.push(wrapTool("nativeGptImage", nativeGptImageDescription, z.toJSONSchema(nativeGptImageSchema), async (input, target, signal) => {
     const args = nativeGptImageSchema.parse(input);
     if (!target.connectionId || !target.directory || !target.canvasId) throw new Error("nativeGptImage 必须明确指定 connectionId、directory 与 canvasId");
@@ -760,8 +728,8 @@ export async function getMcpTools(): Promise<McpTool[]> {
       }) as Record<string, unknown>, signal, directory);
       return controlDetails(result);
     };
-    const readPlanTask = async (plan: NativeGptImagePlan) => {
-      if (connection.id !== plan.connectionId || directory !== plan.directory || target.canvasId !== plan.canvasId) {
+    const readPlanTask = async (plan: NativeGptImagePlanPayload) => {
+      if (directory !== plan.directory || target.canvasId !== plan.canvasId) {
         throw new Error("准备任务的页面、工作区或画布已变化");
       }
       const [node, status, configResult, edges] = await Promise.all([
@@ -769,22 +737,22 @@ export async function getMcpTools(): Promise<McpTool[]> {
       ]);
       return { node, status, configResult, edges };
     };
-    const finishPlan = async (plan: NativeGptImagePlan, outputPath: string) => withDramaWriteLock(directory, async () => {
-      if (!/\.(png|jpe?g|webp)$/i.test(outputPath) || outputPath.startsWith("/") || outputPath.split(/[\\/]/).some(part => part === "..")) {
+    const finishPlan = async (plan: NativeGptImagePlanPayload, outputPath: string) => withDramaWriteLock(plan.directory, async () => {
+      if (!/\.(png|jpe?g|webp)$/i.test(outputPath) || isAbsolute(outputPath) || outputPath.split(/[\\/]/).some(part => part === "..")) {
         throw new Error("生成输出不是工作区内的图片路径，未登记 DramaAsset");
       }
-      await validateDramaReferencePath(directory, outputPath);
-      const output = await resolveWorkspacePath(directory, outputPath);
+      await validateDramaReferencePath(plan.directory, outputPath);
+      const output = await resolveWorkspacePath(plan.directory, outputPath);
       if (!(await stat(output.path)).isFile()) throw new Error("图片输出文件尚未保存，未登记 DramaAsset");
-      const data = await loadDramaProject(directory, plan.projectId);
-      if (!data.project.episodes.some(item => item.id === plan.episodeId)
-        || !isNativeGptImageTestProject(directory, data.project.name)) throw new Error("隔离测试项目或剧集已变化，未登记 DramaAsset");
+      await nativeGptImage.assertNativeGptImageProject(plan.projectId, plan.directory);
+      const data = await loadDramaProject(plan.directory, plan.projectId);
+      if (!data.project.episodes.some(item => item.id === plan.episodeId)) throw new Error("隔离测试剧集已变化，未登记 DramaAsset");
       const asset = data.project.assets.find(item => item.id === plan.assetId && item.kind === "image");
       if (!asset || asset.sourceNodeId !== plan.nodeId || asset.episodeId !== plan.episodeId) throw new Error("隔离测试 DramaAsset 草稿与任务节点不匹配");
       const version = await createDramaAssetImageVersion(data.files, data.project, plan.assetId, {
         id: plan.imageVersionId, filePath: outputPath, sourceNodeId: plan.nodeId, role: plan.role,
       }, data.manifestPath);
-      const savedProject = (await loadDramaProject(directory, plan.projectId)).project;
+      const savedProject = (await loadDramaProject(plan.directory, plan.projectId)).project;
       const savedAsset = savedProject.assets.find(item => item.id === plan.assetId);
       if (!savedAsset?.imageVersions?.some(item => item.id === plan.imageVersionId && item.filePath === outputPath)) {
         throw new Error("图片版本回读失败；生成任务已完成，禁止重新提交");
@@ -792,16 +760,14 @@ export async function getMcpTools(): Promise<McpTool[]> {
       await submitDramaReview(data.files, savedProject, {
         episodeId: plan.episodeId, gate: "G2", objectType: "asset", objectId: plan.assetId, requestId: plan.planId,
       }, data.manifestPath);
-      const verified = await loadDramaProject(directory, plan.projectId);
+      const verified = await loadDramaProject(plan.directory, plan.projectId);
       const review = verified.project.reviewRecords?.find(item => item.requestId === plan.planId);
       if (!review || review.status !== "待审核") throw new Error("图片已登记；G2 待审核记录回读未确认，禁止重新提交生图");
       return { asset: savedAsset, imageVersion: version.version, deduplicatedVersion: version.deduplicated, review };
     });
 
-    for (const [planId, plan] of nativeGptImagePlans) {
-      if (plan.status === "prepared" && plan.expiresAt <= Date.now()) nativeGptImagePlans.delete(planId);
-    }
     if (args.action === "prepare") {
+      nativeGptImage.assertNativeGptImageTestMode();
       const node = await readNode(args.nodeId);
       if (node.type !== "remote-imageGenerationNode") throw new Error("仅允许原生图片生成节点");
       const nodeData = recordValue(node.data);
@@ -829,72 +795,79 @@ export async function getMcpTools(): Promise<McpTool[]> {
       const status = await readStatus(args.nodeId);
       const task = recordValue(status.task);
       const outputs = recordValue(status.outputs);
+      const projectData = await loadDramaProject(directory, args.projectId);
+      const project = projectData.project;
+      if (!project.episodes.some(item => item.id === args.episodeId)) throw new Error("G2 目标剧集不属于此项目");
+      const expectedCanvasId = `dramaCanvas${args.projectId.replaceAll("-", "")}${args.episodeId.replaceAll("-", "")}.json`;
+      if (target.canvasId !== expectedCanvasId) throw new Error("测试节点必须位于其所属项目和剧集的原生 Drama 画布");
+      if (!await nativeGptImage.getNativeGptImageProjectRegistration(args.projectId, directory)) {
+        await callControl(connection.id, "nativeGptImageRegisterProject", { projectId: args.projectId, projectName: project.name }, signal, directory);
+      }
+      const promptHash = createHash("sha256").update(prompt).digest("hex");
+      const planInput = {
+        planId: crypto.randomUUID(), environmentId: "", projectId: args.projectId, directory, directoryHash: "", canvasId: target.canvasId!,
+        nodeId: args.nodeId, episodeId: args.episodeId, assetId: args.assetId, imageVersionId: crypto.randomUUID(),
+        assetName: args.assetName, role: args.role, prompt, promptHash, providerId, providerLabel: String(model.providerLabel ?? providerId),
+        modelId, modelLabel: String(model.label ?? modelId), count: 1 as const, size, ratio, quality, referenceVersions: [],
+        bindingHash: "", createdAt: 0, expiresAt: 0,
+      };
+      const existing = await nativeGptImage.getNativeGptImagePlanForNode(args.projectId, args.nodeId, directory, planInput);
+      if (existing) return nativeGptImagePreview(existing.payload, existing.status, true);
       if (status.status !== "idle" || task.taskId || Object.keys(outputs).length) throw new Error("节点已有生成任务或输出；不得重复提交");
       const edgeResult = await readIncomingEdges(args.nodeId);
       const edges = Array.isArray(edgeResult.edges) ? edgeResult.edges : [];
       if (edges.length || edgeResult.hasMore === true) throw new Error("隔离图片任务禁止连接参考媒体输入；请先移除输入连线并重新准备");
-      const projectData = await loadDramaProject(directory, args.projectId);
-      const project = projectData.project;
-      if (!project.episodes.some(item => item.id === args.episodeId)) throw new Error("G2 目标剧集不属于此项目");
-      if (!isNativeGptImageTestProject(directory, project.name)) throw new Error("受限生图工具只允许在项目名和工作区名均明确标记的隔离测试项目中准备");
-      const promptHash = createHash("sha256").update(prompt).digest("hex");
-      const activePlan = [...nativeGptImagePlans.values()].find(item => item.nodeId === args.nodeId && item.directory === directory);
-      if (activePlan) {
-        const samePlan = activePlan.status === "prepared" && activePlan.expiresAt > Date.now() && activePlan.promptHash === promptHash
-          && activePlan.projectId === args.projectId && activePlan.episodeId === args.episodeId && activePlan.assetId === args.assetId
-          && activePlan.providerId === providerId && activePlan.modelId === modelId && activePlan.size === size && activePlan.ratio === ratio && activePlan.quality === quality;
-        if (samePlan) return { ...nativeGptImagePreview(activePlan), deduplicated: true };
-        throw new Error("此节点已有单次生图计划或任务；先查询原计划状态，禁止另建或重放");
+      const existingAsset = project.assets.find(item => item.id === args.assetId);
+      if (existingAsset) {
+        if (existingAsset.kind !== "image" || existingAsset.name !== args.assetName || existingAsset.description !== prompt
+          || existingAsset.role !== args.role || existingAsset.sourceNodeId !== args.nodeId || existingAsset.episodeId !== args.episodeId
+          || existingAsset.referencePath || existingAsset.imageVersions?.length) throw new Error("指定 DramaAsset ID 已存在且内容不匹配");
+      } else {
+        await createDramaAsset(projectData.files, project, {
+          id: args.assetId, kind: "image", name: args.assetName, description: prompt, role: args.role,
+          reviewStatus: "草稿", sourceNodeId: args.nodeId, episodeId: args.episodeId,
+        }, projectData.manifestPath);
+        const savedAsset = (await loadDramaProject(directory, args.projectId)).project.assets.find(item => item.id === args.assetId);
+        if (!savedAsset || savedAsset.sourceNodeId !== args.nodeId || savedAsset.episodeId !== args.episodeId) throw new Error("隔离测试 DramaAsset 草稿登记回读失败");
       }
-      const planningKey = `${directory}\0${args.nodeId}`;
-      if (nativeGptImagePlanning.has(planningKey)) throw new Error("此节点正在准备单次生图计划，请先查询当前状态");
-      nativeGptImagePlanning.add(planningKey);
-      try {
-        const concurrentPlan = [...nativeGptImagePlans.values()].find(item => item.nodeId === args.nodeId && item.directory === directory);
-        if (concurrentPlan) throw new Error("此节点已有单次生图计划或任务；先查询原计划状态，禁止另建或重放");
-        const existingAsset = project.assets.find(item => item.id === args.assetId);
-        if (existingAsset) {
-          if (existingAsset.kind !== "image" || existingAsset.name !== args.assetName || existingAsset.description !== prompt
-            || existingAsset.role !== args.role || existingAsset.sourceNodeId !== args.nodeId || existingAsset.episodeId !== args.episodeId
-            || existingAsset.referencePath || existingAsset.imageVersions?.length) throw new Error("指定 DramaAsset ID 已存在且内容不匹配");
-        } else {
-          await createDramaAsset(projectData.files, project, {
-            id: args.assetId, kind: "image", name: args.assetName, description: prompt, role: args.role,
-            reviewStatus: "草稿", sourceNodeId: args.nodeId, episodeId: args.episodeId,
-          }, projectData.manifestPath);
-          const savedAsset = (await loadDramaProject(directory, args.projectId)).project.assets.find(item => item.id === args.assetId);
-          if (!savedAsset || savedAsset.sourceNodeId !== args.nodeId || savedAsset.episodeId !== args.episodeId) throw new Error("隔离测试 DramaAsset 草稿登记回读失败");
-        }
-        const planId = crypto.randomUUID();
-        const now = Date.now();
-        const plan: NativeGptImagePlan = {
-          planId, connectionId: connection.id, directory, canvasId: target.canvasId!, nodeId: args.nodeId,
-          projectId: args.projectId, episodeId: args.episodeId, assetId: args.assetId, imageVersionId: crypto.randomUUID(),
-          assetName: args.assetName, role: args.role, prompt, promptHash, providerId, providerLabel: String(model.providerLabel ?? providerId),
-          modelId, modelLabel: String(model.label ?? modelId), size, ratio, quality, status: "prepared", createdAt: now, expiresAt: now + 15 * 60 * 1000,
-        };
-        nativeGptImagePlans.set(planId, plan);
-        return nativeGptImagePreview(plan);
-      } finally {
-        nativeGptImagePlanning.delete(planningKey);
-      }
+      const created = await nativeGptImage.createNativeGptImagePlan(planInput);
+      if (created.deduplicated) return nativeGptImagePreview(created.record.payload, created.record.status, true);
+      return nativeGptImagePreview(created.record.payload, created.record.status);
     }
-    const plan = nativeGptImagePlans.get(args.planId);
-    if (!plan) throw new Error("生图计划不存在或已因服务重启失效；重新检查同一节点状态后再准备，不能直接重试");
-    if (plan.status === "prepared" && plan.expiresAt <= Date.now()) throw new Error("生图计划已过期；重新检查节点状态后再准备");
-    const current = await readPlanTask(plan);
-    const task = recordValue(current.status.task);
-    const outputs = recordValue(current.status.outputs);
+    const planRecord = await nativeGptImage.getNativeGptImagePlan(args.planId);
+    const plan = planRecord.payload;
+    if (directory !== plan.directory || target.canvasId !== plan.canvasId) throw new Error("目标工作区或画布与持久化计划不匹配");
+    if (plan.expiresAt <= Date.now() && ["PREPARED", "APPROVED"].includes(planRecord.status)) throw new Error("生图计划或批准已过期；不得重新准备或盲目执行");
+    let current = await readPlanTask(plan);
+    let task = recordValue(current.status.task);
+    let outputs = recordValue(current.status.outputs);
     if (args.action === "execute") {
-      if (plan.status !== "prepared" || current.status.status !== "idle" || task.taskId || Object.keys(outputs).length) {
+      if (planRecord.status === "PREPARED") {
+        await callControl(connection.id, "nativeGptImageApproval", { planId: plan.planId }, signal, directory);
+        current = await readPlanTask(plan);
+        task = recordValue(current.status.task);
+        outputs = recordValue(current.status.outputs);
+      }
+      const refreshed = await nativeGptImage.getNativeGptImagePlan(plan.planId);
+      if (refreshed.status !== "APPROVED" || current.status.status !== "idle" || task.taskId || Object.keys(outputs).length) {
         throw new Error("计划已执行、状态未知或节点已有任务/输出；只允许查询状态，不允许重试");
       }
+      const registeredProject = await nativeGptImage.assertNativeGptImageProject(plan.projectId, directory);
       const projectData = await loadDramaProject(directory, plan.projectId);
-      if (!projectData.project.episodes.some(item => item.id === plan.episodeId)
-        || !isNativeGptImageTestProject(directory, projectData.project.name)) throw new Error("隔离测试项目或剧集已变化，原计划不可执行");
+      if (registeredProject.project.projectId !== plan.projectId || !projectData.project.episodes.some(item => item.id === plan.episodeId)) {
+        await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "CANCELLED");
+        throw new Error("隔离测试项目或剧集已变化，原计划不可执行");
+      }
+      const asset = projectData.project.assets.find(item => item.id === plan.assetId && item.kind === "image");
+      if (!asset || asset.name !== plan.assetName || asset.description !== plan.prompt || asset.role !== plan.role
+        || asset.sourceNodeId !== plan.nodeId || asset.episodeId !== plan.episodeId || asset.referencePath || asset.imageVersions?.length) {
+        await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "CANCELLED");
+        throw new Error("DramaAsset 草稿已变化或已关联其他生成结果，原批准失效");
+      }
       const nodeData = recordValue(current.node.data);
       const prompt = typeof nodeData.prompt === "string" ? nodeData.prompt : "";
       if (current.node.type !== "remote-imageGenerationNode" || createHash("sha256").update(prompt.trim()).digest("hex") !== plan.promptHash) {
+        await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "CANCELLED");
         throw new Error("图片节点类型或提示词已变化，计划失效；禁止按旧计划执行");
       }
       const configResult = current.configResult;
@@ -910,18 +883,27 @@ export async function getMcpTools(): Promise<McpTool[]> {
         || config.providerId !== plan.providerId || config.modelId !== plan.modelId || config.size !== plan.size
         || config.ratio !== plan.ratio || currentQuality !== plan.quality || !currentSizes.includes(plan.size)
         || !nativeGptImageRatioSizes[plan.ratio]?.includes(plan.size)) {
+        await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "CANCELLED");
         throw new Error("Provider、模型或参数已变化，计划失效；禁止按旧计划执行");
       }
       const incomingEdges = Array.isArray(current.edges.edges) ? current.edges.edges : [];
-      if (incomingEdges.length || current.edges.hasMore === true) throw new Error("检测到新输入连线，计划失效；禁止提交参考媒体");
+      if (incomingEdges.length || current.edges.hasMore === true) {
+        await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "CANCELLED");
+        throw new Error("检测到新输入连线，计划失效；禁止提交参考媒体");
+      }
       if (!(await getSubscriptionStatus()).authenticated) throw new Error("GPT 会员生图授权当前不可用，未提交任务");
-      plan.status = "submitting";
+      await nativeGptImage.claimNativeGptImagePlan(plan.planId);
       try {
         await callNodeTool(plan.nodeId, "node:generateImage");
-        plan.status = "submitted";
-        return { planId: plan.planId, nodeId: plan.nodeId, status: plan.status, count: 1, message: "已提交单张原生图片任务；使用 action=status 查询原任务，禁止再次提交。" };
+        const submitted = await readStatus(plan.nodeId);
+        const submittedTask = recordValue(submitted.task);
+        const taskId = typeof submittedTask.taskId === "string" ? submittedTask.taskId : undefined;
+        const state = typeof submittedTask.state === "string" ? submittedTask.state : "unknown";
+        await nativeGptImage.transitionNativeGptImagePlan(plan.planId, ["running", "queued", "submitting"].includes(state) ? "SUBMITTED" : "UNKNOWN", { ...(taskId ? { upstreamTaskId: taskId } : {}) });
+        return { planId: plan.planId, nodeId: plan.nodeId, status: ["running", "queued", "submitting"].includes(state) ? "SUBMITTED" : "UNKNOWN", count: 1,
+          taskId, retryAllowed: false, message: "仅可查询此原任务；在结果明确前禁止再次提交。" };
       } catch {
-        plan.status = "unknown";
+        await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "UNKNOWN");
         throw new Error("提交过程未能确认；使用 action=status 检查原节点任务与输出，禁止盲目重试。");
       }
     }
@@ -931,25 +913,24 @@ export async function getMcpTools(): Promise<McpTool[]> {
     if (taskState === "succeeded" && outputPath) {
       try {
         const completed = await finishPlan(plan, outputPath);
-        plan.status = "succeeded";
-        plan.outputPath = outputPath;
+        await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "SUCCEEDED", { upstreamTaskId: typeof task.taskId === "string" ? task.taskId : undefined, outputPath });
         return {
-          planId: plan.planId, nodeId: plan.nodeId, status: plan.status, outputPath,
+          planId: plan.planId, nodeId: plan.nodeId, status: "SUCCEEDED", outputPath,
           assetId: completed.asset.id, imageVersionId: completed.imageVersion.id,
           g2ReviewId: completed.review.id, g2Status: completed.review.status,
           deduplicatedVersion: completed.deduplicatedVersion,
         };
       } catch {
-        plan.status = "unknown";
-        plan.outputPath = outputPath;
+        await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "UNKNOWN", { upstreamTaskId: typeof task.taskId === "string" ? task.taskId : undefined, outputPath });
         throw new Error("图片任务已成功但资产或 G2 回读尚未确认；再次调用 action=status 可幂等补录，禁止重新提交生图。");
       }
     }
-    if (taskState === "failed" || taskState === "cancelled") plan.status = "failed";
-    else if (["running", "queued", "submitting"].includes(taskState)) plan.status = "submitted";
-    else if (plan.status !== "prepared") plan.status = "unknown";
+    if (taskState === "failed" || taskState === "cancelled") await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "FAILED", { upstreamTaskId: typeof task.taskId === "string" ? task.taskId : undefined });
+    else if (["running", "queued", "submitting"].includes(taskState)) await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "SUBMITTED", { upstreamTaskId: typeof task.taskId === "string" ? task.taskId : undefined });
+    else if (["EXECUTING", "SUBMITTED", "UNKNOWN"].includes(planRecord.status)) await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "UNKNOWN", { upstreamTaskId: typeof task.taskId === "string" ? task.taskId : undefined });
+    const latest = await nativeGptImage.getNativeGptImagePlan(plan.planId);
     return {
-      planId: plan.planId, nodeId: plan.nodeId, status: plan.status, taskState,
+      planId: plan.planId, nodeId: plan.nodeId, status: latest.status, taskState,
       hasOutput: Object.keys(outputs).length > 0, taskId: typeof task.taskId === "string" ? task.taskId : undefined,
       retryAllowed: false,
     };

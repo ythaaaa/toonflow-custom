@@ -1,6 +1,8 @@
 import { locale } from "@toonflow/i18n/vue";
-import { onScopeDispose, shallowRef, watch, type WatchSource } from "vue";
+import { h, onScopeDispose, shallowRef, watch, type WatchSource } from "vue";
 import { useRouter } from "vue-router";
+import axios from "axios";
+import { ElMessageBox } from "element-plus";
 import type { NodeToolInfo } from "@toonflow/tools-scaffold/runtime";
 import { invalidateNodeModels } from "@toonflow/nodes-scaffold/nodeAi";
 import { saveSettings, settings } from "@/stores/settings";
@@ -102,6 +104,60 @@ export function useMcpControl() {
           callSignal.throwIfAborted();
           if (request.name === "getAppState") result = getState();
           else if (request.name === "getSettings") result = readSettings();
+          else if (request.name === "nativeGptImageRegisterProject") {
+            const { projectId, projectName } = request.args;
+            if (typeof projectId !== "string" || typeof projectName !== "string" || request.directory !== workspaceStore.project?.directory) {
+              throw new Error("测试项目身份或当前工作区已变化");
+            }
+            const detail = h("div", [
+              h("p", `项目：${projectName}`),
+              h("p", `稳定项目 ID：${projectId}`),
+              h("p", "将把此项目登记到当前隔离测试环境，并绑定当前工作区。此操作不提交生图任务。"),
+            ]);
+            await ElMessageBox.confirm(detail, "登记隔离测试项目", {
+              type: "warning", confirmButtonText: "登记此测试项目", cancelButtonText: "取消",
+              closeOnClickModal: false, distinguishCancelAndClose: true,
+            });
+            callSignal.throwIfAborted();
+            const { data: registrationResponse } = await axios.post("/api/nativeGptImage/project/register",
+              { projectId, directory: workspaceStore.project?.directory },
+              { headers: { "x-toonflow-workspace": "1" }, signal: callSignal });
+            result = registrationResponse.data;
+          }
+          else if (request.name === "nativeGptImageApproval") {
+            const planId = request.args.planId;
+            if (typeof planId !== "string" || request.directory !== workspaceStore.project?.directory) throw new Error("生图计划或当前工作区已变化");
+            const headers = { "x-toonflow-workspace": "1" };
+            const { data: previewResponse } = await axios.get<{ data: {
+              planId: string; environmentId: string; projectId: string; canvasId: string; nodeId: string; episodeId: string;
+              assetId: string; assetName: string; role: string;
+              prompt: string; providerId: string; provider: string; modelId: string; model: string;
+              count: number; size: string; ratio: string; quality: string;
+              referenceVersions: string[]; expiresAt: number;
+            } }>(`/api/nativeGptImage/plan?planId=${encodeURIComponent(planId)}`, { headers, signal: callSignal });
+            const preview = previewResponse.data;
+            if (!preview || preview.planId !== planId || preview.count !== 1) throw new Error("服务端返回的批准预览与计划不匹配");
+            const detail = h("div", { class: "nativeGptImageApproval" }, [
+              h("p", `计划 ID：${preview.planId}`),
+              h("p", `测试环境：${preview.environmentId}`),
+              h("p", `项目 / 剧集：${preview.projectId} / ${preview.episodeId}`),
+              h("p", `画布 / 节点：${preview.canvasId} / ${preview.nodeId}`),
+              h("p", `资产：${preview.assetName}（${preview.assetId}）；用途：${preview.role}`),
+              h("p", `Provider / 模型：${preview.provider}（${preview.providerId}） / ${preview.model}（${preview.modelId}）`),
+              h("p", `数量：${preview.count} 张；画幅：${preview.ratio}；分辨率：${preview.size}；质量：${preview.quality}`),
+              h("p", `参考图片版本：${preview.referenceVersions.length ? preview.referenceVersions.join("、") : "无"}`),
+              h("p", { class: "approvalPromptLabel" }, "完整提示词："),
+              h("pre", { class: "approvalPrompt", style: { maxHeight: "35vh", overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere" } }, preview.prompt),
+              h("p", "批准后将占用隔离测试环境唯一一次生成额度。"),
+            ]);
+            await ElMessageBox.confirm(detail, "批准单次原生 GPT 会员生图", {
+              type: "warning", confirmButtonText: "批准并提交 1 张", cancelButtonText: "拒绝",
+              closeOnClickModal: false, closeOnPressEscape: true, distinguishCancelAndClose: true,
+            });
+            callSignal.throwIfAborted();
+            const { data: approvalResponse } = await axios.post("/api/nativeGptImage/approval", { planId }, { headers, signal: callSignal });
+            result = approvalResponse.data;
+          }
           else if (request.name === "confirmPluginInstall") {
             const { name, type, version, source, overwrite } = request.args;
             if (typeof name !== "string" || !name.trim() || typeof type !== "string" || typeof source !== "string"
