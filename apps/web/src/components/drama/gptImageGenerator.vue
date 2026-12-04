@@ -18,11 +18,16 @@
       <strong>生成前确认</strong>
       <div><span>当前镜头</span><b>{{ generationTarget || "未指定" }}</b></div>
       <div><span>画幅比例</span><b>{{ aspectRatio }}</b></div>
+      <div><span>Provider</span><b>gptImageSubscription · {{ status.model || "模型待确认" }}</b></div>
       <div><span>会员授权</span><b>{{ statusState === "loading" ? "读取中…" : statusState === "error" ? "状态暂不可用" : status.authenticated ? "已连接" : "未授权" }}</b></div>
       <div><span>本次参考图</span><b>{{ selectedReferenceOptions.length ? selectedReferenceOptions.map(item => item.label).join("、") : "无" }}</b></div>
+      <div v-if="planNodeId"><span>MCP Plan</span><b>{{ planStatus?.status || "读取中或未准备" }}</b><el-button text size="small" @click="refreshPlanStatus">刷新</el-button></div>
+      <div v-if="planNodeId"><span>创作者审批</span><b>{{ planStatus?.approvalStatus || "待查询" }}</b></div>
+      <div><span>执行许可</span><b>{{ statusState === "ready" && status.imageGenerationSupported ? planNodeId ? "仅限已批准的 MCP Plan" : "可用" : "已禁用" }}</b></div>
       <div class="confirmedPrompt"><span>生图提示词</span><p>{{ prompt || "请输入提示词" }}</p></div>
     </section>
-    <div class="gptImageActions"><el-button type="primary" :disabled="statusState !== 'ready' || !status.authenticated || !prompt.trim() || generating || saving || referenceUploading" :loading="generating || saving" @click="generate">{{ generating ? "正在生成…" : saving ? "正在保存素材…" : generatedImage ? "重新生成" : selectedReferenceIds.length ? "参考图编辑" : "生成图片" }}</el-button><span v-if="generating">请求已提交，等待订阅服务返回图片。</span><span v-else-if="generatedImage && generatedPersisted">生成成功，已保存到项目素材库。</span><span v-else-if="generatedImage && saving">图片已生成，正在保存关联信息。</span><span v-else-if="generatedImage">图片已生成，但项目关联尚未保存；请检查工作区权限后重试。</span><span v-else>模型 {{ status.model || "读取中" }}；质量请求为 auto。</span></div>
+    <div class="gptImageActions"><el-button type="primary" :disabled="!!planNodeId || statusState !== 'ready' || !status.authenticated || !status.imageGenerationSupported || !prompt.trim() || generating || saving || referenceUploading" :loading="generating || saving" @click="generate">{{ generating ? "正在生成…" : saving ? "正在保存素材…" : generatedImage ? "重新生成" : selectedReferenceIds.length ? "参考图编辑" : "生成图片" }}</el-button><span v-if="generating">请求已提交，等待订阅服务返回图片。</span><span v-else-if="generatedImage && generatedPersisted">生成成功，已保存到项目素材库。</span><span v-else-if="generatedImage && saving">图片已生成，正在保存关联信息。</span><span v-else-if="generatedImage">图片已生成，但项目关联尚未保存；请检查工作区权限后重试。</span><span v-else>模型 {{ status.model || "读取中" }}；质量请求为 auto。</span></div>
+    <el-alert v-if="statusState === 'ready' && !status.imageGenerationSupported" type="warning" :closable="false" :title="status.imageGenerationBlocker" />
     <el-alert v-if="generationError" type="error" :closable="false" :title="generationError" />
     <div v-if="previewUrl" class="gptImagePreview"><img :src="previewUrl" alt="GPT 会员生图预览" /><div><span>{{ previewLabel }}</span><el-button v-if="generatedImage" size="small" type="primary" :disabled="!generatedPersisted || saving" :loading="saving" @click="emit('useImage', generatedImage.path)">使用图片</el-button></div></div>
   </div>
@@ -48,6 +53,7 @@ const props = defineProps<{
   initialImagePath?: string;
   initialImageLabel?: string;
   generationTarget?: string;
+  planNodeId?: string;
   initialGeneratedImage?: GeneratedImage;
   generatedPersisted: boolean;
   saving: boolean;
@@ -60,7 +66,8 @@ const emit = defineEmits<{
   useImage: [path: string];
 }>();
 
-const status = ref({ authenticated: false, email: "", expiresAt: null as number | null, model: "gpt-image-2", aspectRatios: ["1:1", "16:9", "9:16"], quality: "auto" });
+const status = ref({ authenticated: false, email: "", expiresAt: null as number | null, model: "gpt-image-2", aspectRatios: ["1:1", "16:9", "9:16"], quality: "auto", imageGenerationSupported: false, imageGenerationBlocker: "图片生成能力尚未确认" });
+const planStatus = ref<{ status: string; planId: string | null; approvalStatus: string }>();
 const statusState = ref<"loading" | "ready" | "error">("loading");
 const authBusy = ref(false);
 const generating = ref(false);
@@ -102,6 +109,16 @@ watch(() => referenceOptions.value.map(item => item.id), availableIds => {
   selectedReferenceIds.value = selectedReferenceIds.value.filter(id => available.has(id));
 }, { immediate: true, deep: true });
 onMounted(refreshStatus);
+watch(() => [props.projectId, props.directory, props.planNodeId] as const, () => { void refreshPlanStatus(); }, { immediate: true });
+async function refreshPlanStatus() {
+  planStatus.value = undefined;
+  const { projectId, directory, planNodeId } = props;
+  if (!planNodeId) return;
+  try {
+    const params = new URLSearchParams({ projectId, directory, nodeId: planNodeId });
+    planStatus.value = await http<typeof planStatus.value>({ method: "GET", url: `/api/nativeGptImage/nodeStatus?${params}`, timeout: 10000 });
+  } catch { planStatus.value = { status: "状态不可用", planId: null, approvalStatus: "待查询" }; }
+}
 onScopeDispose(() => releasePreview?.());
 
 async function refreshStatus() {
@@ -209,6 +226,7 @@ async function generate() {
   if (!props.prompt.trim() || generating.value || props.saving) return;
   if (statusState.value !== "ready") { ElMessage.warning("GPT 会员授权状态暂不可用，请确认状态后再生成"); return; }
   if (!status.value.authenticated) { ElMessage.warning("请先完成独立 ChatGPT 授权"); return; }
+  if (props.planNodeId || !status.value.imageGenerationSupported) { ElMessage.warning("当前执行未获许可；镜头生图请使用已批准的 MCP Plan"); return; }
   const selected = referenceOptions.value.filter(item => selectedReferenceIds.value.includes(item.id));
   if (selected.some(item => !imageMimeType(item.referencePath))) { ElMessage.error("参考素材需要使用 PNG、JPEG 或 WebP 文件"); return; }
   if (selected.length > 5) { ElMessage.error("GPT 会员生图每次最多使用 5 张参考图，请先取消多余图片"); return; }

@@ -195,7 +195,13 @@ export type NativeGptImagePlanPayload = {
   directoryHash: string;
   canvasId: string;
   nodeId: string;
+  nodeKind?: "imageNode" | "dramaNode";
   episodeId: string;
+  shotId?: string;
+  videoSegmentIds?: string[];
+  executionMode?: "provider" | "mock";
+  sourceProviderId?: string;
+  sourceModelId?: string;
   assetId: string;
   imageVersionId: string;
   assetName: string;
@@ -211,6 +217,8 @@ export type NativeGptImagePlanPayload = {
   ratio: string;
   quality: string;
   referenceVersions: string[];
+  referenceInputs?: { assetId: string; versionId: string; filePath: string; mimeType: string; role: string; fileHash?: string }[];
+  reviewRecordIds?: string[];
   bindingHash: string;
   createdAt: number;
   expiresAt: number;

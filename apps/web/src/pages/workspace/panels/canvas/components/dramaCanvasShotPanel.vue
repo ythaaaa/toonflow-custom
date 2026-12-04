@@ -18,6 +18,7 @@
             :projectId="state.project.id"
             :directory="state.directory"
             :generationTarget="shot.number"
+            :planNodeId="gptImageNodeId"
             :referenceOptions="referenceOptions"
             :initialReferenceAssetIds="automaticReferenceIds"
             :initialImagePath="firstFrame?.referencePath"
@@ -68,7 +69,7 @@ import gptImageGenerator from "@/components/drama/gptImageGenerator.vue";
 import mentionThumbnail from "@/components/agent/mentionThumbnail.vue";
 import useWorkspaceFiles from "@/lib/workspaceFiles";
 import { getDramaReviewStatus, saveDramaProject, updateShot, type DramaAsset, type DramaProject, type DramaShot } from "@/lib/dramaWorkspace";
-import { dramaCharacterDisplayName, type DramaCanvasBinding, type DramaCanvasState } from "@/lib/dramaCanvas";
+import { dramaCanvasNodeId, dramaCharacterDisplayName, type DramaCanvasBinding, type DramaCanvasState } from "@/lib/dramaCanvas";
 import type { DramaWorkspaceFiles } from "@toonflow/drama-workspace";
 
 type GeneratedImage = { path: string; mimeType: string; prompt: string; aspectRatio: string; modelId: string; referenceAssetIds: string[]; width?: number; height?: number };
@@ -91,13 +92,16 @@ let releaseGeneratedUrl: (() => void) | undefined;
 const episode = computed(() => props.state.project.episodes.find(item => item.id === props.binding.episodeId));
 const activeScenes = computed(() => episode.value?.scenes.filter(item => !item.archived) ?? []);
 const shot = computed(() => episode.value?.shots.find(item => item.id === props.binding.shotId));
+const gptImageNodeId = computed(() => shot.value ? dramaCanvasNodeId({ role: "gptImage", projectId: props.state.project.id,
+  episodeId: props.state.episodeId, shotId: shot.value.id }) : "");
 const scene = computed(() => episode.value?.scenes.find(item => item.id === shot.value?.sceneId));
 const firstFrame = computed(() => props.state.project.assets.find(item => item.id === shot.value?.firstFrameAssetId && item.kind === "image"));
 const generatedAssets = computed(() => {
   const currentShot = shot.value;
   if (!currentShot) return [];
   const seen = new Set<string>();
-  return props.state.project.assets.filter(item => item.kind === "image" && item.generatedBy === "gptImageSubscription"
+  return props.state.project.assets.filter(item => item.kind === "image" && (item.generatedBy === "gptImageSubscription"
+      || item.sourceNodeId === gptImageNodeId.value && !!item.imageVersions?.length)
     && item.shotId === currentShot.id && (!item.projectId || item.projectId === props.state.project.id)
     && (!item.episodeId || item.episodeId === props.state.episodeId) && !seen.has(item.id) && !!seen.add(item.id))
     .slice().sort((left, right) => Date.parse(right.generatedAt ?? "") - Date.parse(left.generatedAt ?? ""));

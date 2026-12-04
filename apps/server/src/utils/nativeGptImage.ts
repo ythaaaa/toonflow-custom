@@ -42,6 +42,12 @@ export function nativeGptImageBindingHash(value: Omit<NativeGptImagePlanPayload,
     directoryHash: value.directoryHash,
     canvasId: value.canvasId,
     nodeId: value.nodeId,
+    nodeKind: value.nodeKind,
+    shotId: value.shotId,
+    videoSegmentIds: value.videoSegmentIds,
+    executionMode: value.executionMode,
+    sourceProviderId: value.sourceProviderId,
+    sourceModelId: value.sourceModelId,
     promptHash: value.promptHash,
     providerId: value.providerId,
     modelId: value.modelId,
@@ -50,6 +56,8 @@ export function nativeGptImageBindingHash(value: Omit<NativeGptImagePlanPayload,
     ratio: value.ratio,
     quality: value.quality,
     referenceVersions: value.referenceVersions,
+    referenceInputs: value.referenceInputs,
+    reviewRecordIds: value.reviewRecordIds,
     episodeId: value.episodeId,
     assetId: value.assetId,
     imageVersionId: value.imageVersionId,
@@ -97,6 +105,11 @@ export async function assertNativeGptImageProject(projectId: string, directory: 
 
 function samePlanParameters(current: NativeGptImagePlanPayload, next: Omit<NativeGptImagePlanPayload, "environmentId" | "directoryHash" | "bindingHash" | "createdAt" | "expiresAt">) {
   return current.projectId === next.projectId && current.directory === next.directory && current.canvasId === next.canvasId && current.nodeId === next.nodeId
+    && current.nodeKind === next.nodeKind && current.shotId === next.shotId
+    && JSON.stringify(current.videoSegmentIds ?? []) === JSON.stringify(next.videoSegmentIds ?? [])
+    && current.executionMode === next.executionMode && current.sourceProviderId === next.sourceProviderId && current.sourceModelId === next.sourceModelId
+    && JSON.stringify(current.referenceInputs ?? []) === JSON.stringify(next.referenceInputs ?? [])
+    && JSON.stringify(current.reviewRecordIds ?? []) === JSON.stringify(next.reviewRecordIds ?? [])
     && current.episodeId === next.episodeId && current.assetId === next.assetId && current.assetName === next.assetName
     && current.role === next.role && current.promptHash === next.promptHash && current.providerId === next.providerId
     && current.modelId === next.modelId && current.count === next.count && current.size === next.size && current.ratio === next.ratio
@@ -149,6 +162,22 @@ export async function getNativeGptImagePlan(planId: string) {
   return record;
 }
 
+export async function getNativeGptImageNodeStatus(req: Request, projectId: string, nodeId: string, directory: string) {
+  assertNativeGptImageTestMode();
+  const creator = await multiTenant.authorizeCreator(req);
+  const registration = await getNativeGptImageProjectRegistration(projectId, directory);
+  if (!registration) return { status: "UNREGISTERED", planId: null, approvalStatus: "未准备" };
+  if (registration.ownerUserId !== creator.id && creator.role !== "admin") fail("当前创作者无权查看此隔离项目的计划", 403);
+  const record = await multiTenant.getNativeGptImagePlanForNode(projectId, nodeId);
+  if (!record) return { status: "NOT_PREPARED", planId: null, approvalStatus: "未准备" };
+  if (record.payload.environmentId !== registration.environmentId || record.payload.directoryHash !== registration.directoryHash) {
+    fail("计划属于其他测试环境或工作区", 403);
+  }
+  return { status: record.status, planId: record.payload.planId,
+    approvalStatus: record.status === "APPROVED" ? "已批准，待消费" : record.status === "PREPARED" ? "待创作者批准"
+      : ["EXECUTING", "SUBMITTED", "SUCCEEDED", "FAILED", "UNKNOWN"].includes(record.status) ? "批准已消费" : "不可执行" };
+}
+
 export async function getNativeGptImageApprovalPreview(req: Request, planId: string) {
   const creator = await multiTenant.authorizeCreator(req);
   const record = await getNativeGptImagePlan(planId);
@@ -165,6 +194,8 @@ export async function getNativeGptImageApprovalPreview(req: Request, planId: str
     modelId: payload.modelId, model: payload.modelLabel, count: payload.count,
     size: payload.size, ratio: payload.ratio, quality: payload.quality,
     referenceVersions: payload.referenceVersions, expiresAt: payload.expiresAt,
+    shotId: payload.shotId, videoSegmentIds: payload.videoSegmentIds ?? [], referenceInputs: payload.referenceInputs ?? [],
+    reviewRecordIds: payload.reviewRecordIds ?? [],
   };
 }
 

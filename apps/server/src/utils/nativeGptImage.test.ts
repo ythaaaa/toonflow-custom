@@ -3,10 +3,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { mkdtemp, mkdir, readFile, readdir, rm, writeAtomic } from "@toonflow/file";
-import { createDramaAsset, createDramaAssetImageVersion, createDramaProject, type DramaWorkspaceFiles } from "@toonflow/drama-workspace";
+import { createDramaAsset, createDramaAssetImageVersion, createDramaProject, createEpisode, createScene, createSeason, createShot, createVideoSegment, updateVideoSegment, type DramaWorkspaceFiles } from "@toonflow/drama-workspace";
 import { openDatabase } from "@toonflow/multi-tenant-db";
 import type { AdminDatabase, NativeGptImagePlanPayload } from "@toonflow/multi-tenant-db";
 import { isNativeGptImageProjectRegistered, nativeGptImageBindingHash } from "@/utils/nativeGptImage";
+import { linkDramaImageResult, readDramaImageTarget } from "@/utils/nativeGptImageDrama";
+import { assertSubscriptionImageExecutionSupported } from "@/utils/gptImageSubscription";
 
 let dataDirectory = "";
 let database: AdminDatabase;
@@ -33,6 +35,38 @@ async function approvePlan(value: NativeGptImagePlanPayload, now = Date.now(), e
   return database.approveNativeGptImagePlan(value.planId, value.bindingHash, "creator-test", now, expiresAt);
 }
 
+async function syntheticWorkspaceFiles(workspace: string): Promise<DramaWorkspaceFiles> {
+  await mkdir(join(workspace, ".toonflow", "drama", "projects"), { recursive: true });
+  const write: DramaWorkspaceFiles["write"] = async (path, content, exclusive = false) => {
+    const target = resolve(workspace, path);
+    await mkdir(dirname(target), { recursive: true });
+    await writeAtomic(target, typeof content === "string" ? content : content instanceof Blob ? Buffer.from(await content.arrayBuffer()) : Buffer.from(content), { exclusive });
+  };
+  return {
+    async list(path = "") {
+      const entries = await readdir(resolve(workspace, path), { withFileTypes: true });
+      return { entries: entries.map(item => ({ name: item.name, path: path ? `${path}/${item.name}` : item.name,
+        type: item.isDirectory() ? "directory" as const : "file" as const })) };
+    },
+    async readText(path) { return readFile(resolve(workspace, path), "utf8"); },
+    async readTextSnapshot(path) {
+      const content = await readFile(resolve(workspace, path), "utf8");
+      return { text: content, encoding: "utf-8" as const, revision: createHash("sha256").update(content).digest("hex") };
+    },
+    async readJson<T>(path: string) { return JSON.parse(await readFile(resolve(workspace, path), "utf8")) as T; },
+    write,
+    async writeTextSnapshot(path, content, snapshot) {
+      const current = await readFile(resolve(workspace, path), "utf8");
+      if (createHash("sha256").update(current).digest("hex") !== snapshot.revision) throw new Error("synthetic workspace revision changed");
+      await write(path, content);
+      return createHash("sha256").update(content).digest("hex");
+    },
+    async writeJson(path, content, exclusive = false) { await write(path, `${JSON.stringify(content, null, 2)}\n`, exclusive); },
+    async mkdir(path) { await mkdir(resolve(workspace, path), { recursive: true }); },
+    async remove(path, recursive = false) { await rm(resolve(workspace, path), { recursive, force: false }); },
+  };
+}
+
 beforeEach(async () => {
   dataDirectory = await mkdtemp(join(tmpdir(), "toonflow-native-gpt-image-"));
   database = (await openDatabase(dataDirectory, true))!;
@@ -45,7 +79,15 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await database?.close();
-  if (dataDirectory) await rm(dataDirectory, { recursive: true, force: true });
+  if (dataDirectory) {
+    for (let attempt = 0; attempt < 12; attempt++) {
+      try { await rm(dataDirectory, { recursive: true, force: true }); break; }
+      catch (error) {
+        if ((error as { code?: string }).code !== "EBUSY" || attempt === 11) throw error;
+        await Bun.sleep(100 * (attempt + 1));
+      }
+    }
+  }
 });
 
 describe("原生会员生图计划安全边界", () => {
@@ -170,43 +212,13 @@ describe("原生会员生图计划安全边界", () => {
     expect(compose).toContain("name: toonflow_phase3_test_data");
     expect(compose).toContain("name: toonflow_phase3_test_network");
     expect(compose).toContain("127.0.0.1:3001:3000");
-    expect(compose).toContain("127.0.0.1:1456:1455");
+    expect(compose).toContain("127.0.0.1:1456:1456");
     expect(compose).not.toContain("toonflow_toonflowData");
   });
 
   test("稳定图片版本 ID 重放不会重复创建版本", async () => {
     const workspace = join(dataDirectory, "syntheticWorkspace");
-    await mkdir(join(workspace, ".toonflow", "drama"), { recursive: true });
-    await mkdir(join(workspace, ".toonflow", "drama", "projects"), { recursive: true });
-    const files: DramaWorkspaceFiles = {
-      async list(path = "") {
-        const target = resolve(workspace, path);
-        const entries = await readdir(target, { withFileTypes: true });
-        return { entries: entries.filter(item => item.isFile() || item.isDirectory()).map(item => ({
-          name: item.name, path: path ? `${path}/${item.name}` : item.name, type: item.isDirectory() ? "directory" as const : "file" as const,
-        })) };
-      },
-      async readText(path) { return readFile(resolve(workspace, path), "utf8"); },
-      async readTextSnapshot(path) {
-        const text = await readFile(resolve(workspace, path), "utf8");
-        return { text, encoding: "utf-8" as const, revision: createHash("sha256").update(text).digest("hex") };
-      },
-      async readJson<T>(path: string) { return JSON.parse(await readFile(resolve(workspace, path), "utf8")) as T; },
-      async write(path, content, exclusive = false) {
-        const target = resolve(workspace, path);
-        await mkdir(dirname(target), { recursive: true });
-        await writeAtomic(target, typeof content === "string" ? content : content instanceof Blob ? Buffer.from(await content.arrayBuffer()) : Buffer.from(content), { exclusive });
-      },
-      async writeTextSnapshot(path, content, snapshot) {
-        const current = await readFile(resolve(workspace, path), "utf8");
-        if (createHash("sha256").update(current).digest("hex") !== snapshot.revision) throw new Error("synthetic workspace revision changed");
-        await this.write(path, content);
-        return createHash("sha256").update(content).digest("hex");
-      },
-      async writeJson(path, content, exclusive = false) { await this.write(path, `${JSON.stringify(content, null, 2)}\n`, exclusive); },
-      async mkdir(path) { await mkdir(resolve(workspace, path), { recursive: true }); },
-      async remove(path, recursive = false) { await rm(resolve(workspace, path), { recursive, force: false }); },
-    };
+    const files = await syntheticWorkspaceFiles(workspace);
     const project = await createDramaProject(files, {
       id: "c8842e89-f5af-4e20-a2d8-dbf3436027a4", name: "Synthetic phase3 test", genre: "test", style: "cartoon", targetEpisodes: 1, targetDuration: 30,
     });
@@ -220,5 +232,80 @@ describe("原生会员生图计划安全边界", () => {
     expect((await createDramaAssetImageVersion(files, project, asset.id, input, projectPath)).deduplicated).toBe(true);
     expect(project.assets.find(item => item.id === asset.id)?.imageVersions).toHaveLength(1);
     expect(project.assets.filter(item => item.id === asset.id)).toHaveLength(1);
+  });
+
+  test("Drama 生图节点读取镜头提示词、当前参考图版本和视频片段，并拒绝错误绑定", async () => {
+    const files = await syntheticWorkspaceFiles(join(dataDirectory, "dramaTarget"));
+    const project = await createDramaProject(files, { id: randomUUID(), name: "Mock Drama", genre: "test", style: "cartoon", targetEpisodes: 1, targetDuration: 30 });
+    const manifestPath = `.toonflow/drama/projects/${project.id}/project.json`;
+    const season = createSeason(project, "第一季");
+    const episode = await createEpisode(files, project, season.id, { title: "第一集" }, manifestPath);
+    const scene = await createScene(files, project, episode.id, { heading: "室内", location: "客厅" }, manifestPath);
+    const reference = await createDramaAsset(files, project, { id: randomUUID(), kind: "image", name: "角色参考", sourceNodeId: "mockReference" }, manifestPath);
+    const referenceVersionId = randomUUID();
+    await createDramaAssetImageVersion(files, project, reference.id, { id: referenceVersionId, filePath: "assets/reference.png", sourceNodeId: "mockReference", role: "人物参考" }, manifestPath);
+    const shot = await createShot(files, project, episode.id, { sceneId: scene.id, imagePrompt: "暖色调人物近景", referenceAssetIds: [reference.id] }, manifestPath);
+    const segment = await createVideoSegment(files, project, episode.id, { name: "片段一" }, manifestPath);
+    await updateVideoSegment(files, project, episode.id, segment.id, { shotIds: [shot.id] }, manifestPath);
+    const nodeId = `dramaNode:${encodeURIComponent(`gptImage:${project.id}:${episode.id}:${shot.id}`)}`;
+    const node = { type: "dramaNode", data: { dramaBinding: { role: "gptImage", projectId: project.id, episodeId: episode.id, shotId: shot.id } } };
+    const target = readDramaImageTarget(project, episode.id, nodeId, node);
+    expect(target.prompt).toBe("暖色调人物近景");
+    expect(target.references).toEqual([{ assetId: reference.id, versionId: referenceVersionId, filePath: "assets/reference.png", mimeType: "image/png", role: "人物参考" }]);
+    expect(target.videoSegmentIds).toEqual([segment.id]);
+    expect(() => readDramaImageTarget(project, episode.id, "wrong-node", node)).toThrow();
+  });
+
+  test("Mock 图片回写复用稳定版本 ID，刷新回读镜头和 VideoSegment 关联", async () => {
+    const workspace = join(dataDirectory, "dramaWriteback");
+    const files = await syntheticWorkspaceFiles(workspace);
+    const project = await createDramaProject(files, { id: randomUUID(), name: "Mock Writeback", genre: "test", style: "cartoon", targetEpisodes: 1, targetDuration: 30 });
+    const manifestPath = `.toonflow/drama/projects/${project.id}/project.json`;
+    const season = createSeason(project, "第一季");
+    const episode = await createEpisode(files, project, season.id, { title: "第一集" }, manifestPath);
+    const scene = await createScene(files, project, episode.id, { heading: "室内", location: "客厅" }, manifestPath);
+    const shot = await createShot(files, project, episode.id, { sceneId: scene.id, imagePrompt: "暖色调人物近景" }, manifestPath);
+    const segment = await createVideoSegment(files, project, episode.id, { name: "片段一" }, manifestPath);
+    await updateVideoSegment(files, project, episode.id, segment.id, { shotIds: [shot.id] }, manifestPath);
+    const assetId = randomUUID();
+    const versionId = randomUUID();
+    const nodeId = `dramaNode:${encodeURIComponent(`gptImage:${project.id}:${episode.id}:${shot.id}`)}`;
+    await createDramaAsset(files, project, { id: assetId, kind: "image", name: "Mock 生成图", shotId: shot.id, episodeId: episode.id, sourceNodeId: nodeId }, manifestPath);
+    const mockPng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WH2u0wAAAAASUVORK5CYII=", "base64");
+    await files.write("assets/mockGenerated.png", Uint8Array.from(mockPng).buffer, true);
+    const input = { episodeId: episode.id, shotId: shot.id, nodeId, assetId, imageVersionId: versionId,
+      role: "首帧", outputPath: "assets/mockGenerated.png", videoSegmentIds: [segment.id] };
+    expect((await linkDramaImageResult(files, project, manifestPath, input)).deduplicated).toBe(false);
+    expect((await linkDramaImageResult(files, project, manifestPath, input)).deduplicated).toBe(true);
+    const saved = await files.readJson<typeof project>(manifestPath);
+    const savedShot = saved.episodes.find(item => item.id === episode.id)?.shots.find(item => item.id === shot.id);
+    const savedSegment = saved.episodes.find(item => item.id === episode.id)?.videoSegments?.find(item => item.id === segment.id);
+    const savedAsset = saved.assets.find(item => item.id === assetId);
+    expect(savedShot?.referenceAssetIds).toEqual([assetId]);
+    expect(savedShot?.firstFrameAssetId).toBe(assetId);
+    expect(savedSegment?.referenceInputs).toEqual([{ assetId, role: "首帧", order: 1 }]);
+    expect(savedAsset?.imageVersions).toHaveLength(1);
+    expect(savedAsset?.imageVersions?.[0]?.id).toBe(versionId);
+    expect(await readFile(resolve(workspace, input.outputPath))).toEqual(mockPng);
+  });
+
+  test("Drama 计划持久化镜头、参考版本和审核记录，重启后仍为原 Plan ID", async () => {
+    const value = createPlan({ nodeKind: "dramaNode", shotId: randomUUID(), videoSegmentIds: [randomUUID()],
+      referenceVersions: [randomUUID()], referenceInputs: [{ assetId: randomUUID(), versionId: randomUUID(),
+        filePath: "assets/reference.png", mimeType: "image/png", role: "人物参考", fileHash: "a".repeat(64) }], reviewRecordIds: [randomUUID()] });
+    value.referenceInputs![0]!.versionId = value.referenceVersions[0]!;
+    value.bindingHash = nativeGptImageBindingHash(value);
+    await savePlan(value);
+    await database.close();
+    database = (await openDatabase(dataDirectory))!;
+    const persisted = await database.getNativeGptImagePlan(value.planId);
+    expect(persisted?.payload.planId).toBe(value.planId);
+    expect(persisted?.payload.shotId).toBe(value.shotId);
+    expect(persisted?.payload.referenceInputs).toEqual(value.referenceInputs);
+    expect(persisted?.payload.reviewRecordIds).toEqual(value.reviewRecordIds);
+  });
+
+  test("未获官方支持的会员图片执行在任何网络请求之前被阻断", () => {
+    expect(() => assertSubscriptionImageExecutionSupported()).toThrow("未获官方图片生成接口支持");
   });
 });

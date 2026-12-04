@@ -137,6 +137,7 @@ export function useMcpControl() {
             } }>(`/api/nativeGptImage/plan?planId=${encodeURIComponent(planId)}`, { headers, signal: callSignal });
             const preview = previewResponse.data;
             if (!preview || preview.planId !== planId || preview.count !== 1) throw new Error("服务端返回的批准预览与计划不匹配");
+            const isMock = preview.providerId === "toonflowPhase34Mock";
             const detail = h("div", { class: "nativeGptImageApproval" }, [
               h("p", `计划 ID：${preview.planId}`),
               h("p", `测试环境：${preview.environmentId}`),
@@ -149,9 +150,10 @@ export function useMcpControl() {
               h("p", { class: "approvalPromptLabel" }, "完整提示词："),
               h("pre", { class: "approvalPrompt", style: { maxHeight: "35vh", overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere" } }, preview.prompt),
               h("p", "批准后将占用隔离测试环境唯一一次生成额度。"),
+              ...(isMock ? [h("p", "该计划只写入隔离工作区的固定 PNG，不调用图片供应商。")] : []),
             ]);
-            await ElMessageBox.confirm(detail, "批准单次原生 GPT 会员生图", {
-              type: "warning", confirmButtonText: "批准并提交 1 张", cancelButtonText: "拒绝",
+            await ElMessageBox.confirm(detail, isMock ? "批准单次隔离 Mock 图片任务" : "批准单次原生 GPT 会员生图", {
+              type: "warning", confirmButtonText: isMock ? "批准并执行 Mock" : "批准并提交 1 张", cancelButtonText: "拒绝",
               closeOnClickModal: false, closeOnPressEscape: true, distinguishCancelAndClose: true,
             });
             callSignal.throwIfAborted();
