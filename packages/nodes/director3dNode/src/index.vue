@@ -220,12 +220,14 @@ nodeTools.register({
       const { target } = frame.view.controls;
       const horizontal = Math.hypot(position.x - target.x, position.z - target.z);
       const pitch = Math.atan2(position.y - target.y, horizontal) * 180 / Math.PI;
-      const angle = pitch > 18 ? "俯拍" : pitch < -15 ? "仰拍" : "平视";
+      const angle = pitch > 18 ? "俯拍" : pitch > 5 ? "轻俯拍" : pitch < -15 ? "仰拍" : pitch < -5 ? "轻仰拍" : "平视";
+      const pitchDescription = `${pitch >= 0 ? "向下" : "向上"}约 ${Math.abs(pitch).toFixed(1)}°`;
       const focalLengthMm = 24 / (2 * Math.tan(frame.view.camera.fov * Math.PI / 360));
       const point = (value: { x: number; y: number; z: number }) => `(${value.x.toFixed(2)}, ${value.y.toFixed(2)}, ${value.z.toFixed(2)})`;
       return { order: index + 1, time: frame.time, cameraPosition: position, lookAt: target, angle,
         fovDegrees: frame.view.camera.fov, approximateFocalLengthMm: Number(focalLengthMm.toFixed(1)), easing: frame.easing,
-        prompt: `t=${frame.time.toFixed(2)}s 机位${point(position)}，看向${point(target)}，${angle}，垂直视场角 ${frame.view.camera.fov}°，约等效 ${focalLengthMm.toFixed(1)}mm。` };
+        pitchDegrees: Number(pitch.toFixed(1)),
+        prompt: `t=${frame.time.toFixed(2)}s 机位${point(position)}，看向${point(target)}，${angle}（${pitchDescription}），垂直视场角 ${frame.view.camera.fov}°，约等效 ${focalLengthMm.toFixed(1)}mm。` };
     });
     return { planId: plan?.id ?? null, planName: plan?.name ?? "当前固定机位", duration: plan?.duration ?? 0,
       cameraFrames, prompt: `摄影机约束：按以下 3D 导演关键帧保持机位、视线和运镜顺序，不要改成其他角度。焦距为由视场角估算值。\n${cameraFrames.map(frame => frame.prompt).join("\n")}` };
