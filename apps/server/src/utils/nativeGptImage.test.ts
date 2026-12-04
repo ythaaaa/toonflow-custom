@@ -209,6 +209,18 @@ describe("GPT会员生图：个人本地模式与多租户安全边界", () => {
     expect(await database.claimNativeGptImagePlan(value.planId, value.bindingHash, Date.now(), 100, true)).toBe(false);
   });
 
+  test("只允许按原失败任务 ID 恢复未产生输出的失败计划，且不会绕过多租户审批", async () => {
+    const value = createPlan({ nodeKind: "dramaNode" });
+    await savePlan(value);
+    expect(await database.claimNativeGptImagePlan(value.planId, value.bindingHash, Date.now(), 100, true)).toBe(true);
+    expect(await database.transitionNativeGptImagePlan(value.planId, "FAILED", Date.now(), { upstreamTaskId: "prior-task" })).toBe(true);
+    expect(await database.retryFailedNativeGptImagePlan(value.planId, value.bindingHash, "different-task", Date.now())).toBe(false);
+    expect(await database.retryFailedNativeGptImagePlan(value.planId, value.bindingHash, "prior-task", Date.now())).toBe(true);
+    expect((await database.getNativeGptImagePlan(value.planId))?.status).toBe("PREPARED");
+    expect(await database.claimNativeGptImagePlan(value.planId, value.bindingHash, Date.now(), 1)).toBe(false);
+    expect(await database.claimNativeGptImagePlan(value.planId, value.bindingHash, Date.now(), 100, true)).toBe(true);
+  });
+
   test("其他环境或目录中的项目不满足测试项目登记", () => {
     const registration = { environmentId, directoryHash: "a".repeat(64) };
     expect(isNativeGptImageProjectRegistered(registration, environmentId, "a".repeat(64))).toBe(true);

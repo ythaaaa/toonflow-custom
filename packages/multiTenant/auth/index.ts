@@ -318,6 +318,11 @@ export function createMultiTenant(dataDirectory: string) {
       if (!db) fail("原生图片数据库尚未初始化", 503);
       return db.transitionNativeGptImagePlan(planId, status, now, details);
     },
+    async retryFailedNativeGptImagePlan(planId: string, bindingHash: string, upstreamTaskId: string, now: number) {
+      const db = await getDatabase(true);
+      if (!db) fail("原生图片数据库尚未初始化", 503);
+      return db.retryFailedNativeGptImagePlan(planId, bindingHash, upstreamTaskId, now);
+    },
     async getNativeGptImageQuota(): Promise<NativeGptImageQuotaRecord> {
       const db = await getDatabase(true);
       if (!db) fail("原生图片数据库尚未初始化", 503);

@@ -856,7 +856,9 @@ export async function getMcpTools(): Promise<McpTool[]> {
         const expectedCanvasId = `dramaCanvas${args.projectId.replaceAll("-", "")}${args.episodeId.replaceAll("-", "")}.json`;
         if (target.canvasId !== expectedCanvasId) throw new Error("Drama 生图节点必须位于其所属项目和剧集画布");
         const auth = await getSubscriptionStatus();
-        if (!auth.authenticated) throw new Error("请先完成独立 ChatGPT 授权");
+        if (personalMode ? !auth.imageGenerationSupported : !auth.authenticated) {
+          throw new Error(auth.imageGenerationBlocker || "请先完成独立 ChatGPT 授权");
+        }
         const models = await mediaGeneration.listMediaModels();
         const model = models.find(item => item.providerId === "gptImageSubscription" && item.modelId === auth.model && item.type === "image");
         const ratio = targetShot.shot.aspectRatio || "16:9";
@@ -926,7 +928,10 @@ export async function getMcpTools(): Promise<McpTool[]> {
       if (!project.episodes.some(item => item.id === args.episodeId)) throw new Error("G2 目标剧集不属于此项目");
       await ensureProjectRegistration(args.projectId, project.name);
       const testShot = args.testShotId ? readDramaImageShotReferences(project, args.episodeId, args.testShotId) : undefined;
-      if (!testShot && !(await getSubscriptionStatus()).authenticated) throw new Error("GPT 会员生图授权当前不可用");
+      const subscription = await getSubscriptionStatus();
+      if (!testShot && (personalMode ? !subscription.imageGenerationSupported : !subscription.authenticated)) {
+        throw new Error(subscription.imageGenerationBlocker || "GPT 会员生图授权当前不可用");
+      }
       const status = await readStatus(args.nodeId);
       const task = recordValue(status.task);
       const outputs = recordValue(status.outputs);
@@ -1057,10 +1062,36 @@ export async function getMcpTools(): Promise<McpTool[]> {
       }
     }
     if (plan.nodeKind === "dramaNode") {
-      if (args.action === "status" && ["SUCCEEDED", "FAILED", "CANCELLED"].includes(planRecord.status)) {
+      if (args.action === "status" && ["SUCCEEDED", "CANCELLED"].includes(planRecord.status)) {
         return { planId: plan.planId, status: planRecord.status, outputPath: planRecord.outputPath ?? null, retryAllowed: false };
       }
       if (args.action === "execute") {
+        const auth = await getSubscriptionStatus();
+        if (personalMode ? !auth.imageGenerationSupported : !auth.authenticated) {
+          throw new Error(auth.imageGenerationBlocker || "GPT 会员生图授权当前不可用");
+        }
+        if (!personalMode) assertSubscriptionImageExecutionSupported();
+        let retrying = false;
+        if (["FAILED", "SUBMITTED", "UNKNOWN"].includes(planRecord.status)) {
+          let previousTaskId = planRecord.upstreamTaskId;
+          if (!personalMode || !previousTaskId || planRecord.outputPath) {
+            if (planRecord.status === "FAILED") throw new Error("图片任务失败原因不允许自动重试");
+          }
+          if (!personalMode || !previousTaskId || planRecord.outputPath) previousTaskId = undefined;
+          if (previousTaskId) {
+            const previousTask = (await mediaTasks.status(directory, [previousTaskId], false))[0];
+            const previousFailure = recordValue(recordValue(previousTask?.result).data);
+            const notSubmitted = ["failed", "interrupted"].includes(previousTask?.state ?? "")
+              && previousFailure.code === "GPT_IMAGE_ACCOUNT_ID_REQUIRED";
+            if (notSubmitted) {
+              if (planRecord.status !== "FAILED") await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "FAILED", { upstreamTaskId: previousTaskId });
+              await nativeGptImage.retryFailedNativeGptImagePlan(plan.planId, previousTaskId);
+              retrying = true;
+            } else if (planRecord.status === "FAILED") {
+              throw new Error("原图片任务是否已提交无法确认，禁止重新生成");
+            }
+          } else if (planRecord.status === "FAILED") throw new Error("图片任务失败原因不允许自动重试");
+        }
         if (planRecord.status === "PREPARED" && !personalMode) await callControl(connection.id, "nativeGptImageApproval", { planId: plan.planId }, signal, directory);
         const approved = await nativeGptImage.getNativeGptImagePlan(plan.planId);
         if (!(personalMode ? ["PREPARED", "APPROVED"].includes(approved.status) : approved.status === "APPROVED")) throw new Error("生图计划未就绪或已经消费");
@@ -1091,17 +1122,17 @@ export async function getMcpTools(): Promise<McpTool[]> {
           await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "CANCELLED");
           throw new Error("镜头、提示词、参考图片版本或视频片段已变化，原批准失效");
         }
-        const auth = await getSubscriptionStatus();
-        if (!auth.authenticated || !auth.imageGenerationSupported) assertSubscriptionImageExecutionSupported();
         await nativeGptImage.claimNativeGptImagePlan(plan.planId);
+        const taskId = retrying ? crypto.randomUUID() : plan.planId;
+        await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "EXECUTING", { upstreamTaskId: taskId });
         try {
-          const task = await mediaTasks.start(directory, plan.planId, "image", {
+          const task = await mediaTasks.start(directory, taskId, "image", {
             providerId: plan.providerId, modelId: plan.modelId, prompt: plan.prompt, ratio: plan.ratio, size: plan.size,
             other: { quality: plan.quality }, images: (plan.referenceInputs ?? []).map(item => ({ path: item.filePath, mimeType: item.mimeType })),
             outputDirectory: `.toonflow/drama/assets/${plan.projectId}/generated`,
           }, { nodeId: plan.nodeId, canvasPath: plan.canvasId });
-          await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "SUBMITTED", { upstreamTaskId: task.taskId });
-          return { planId: plan.planId, status: "SUBMITTED", taskId: task.taskId, retryAllowed: false };
+          await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "SUBMITTED", { upstreamTaskId: taskId });
+          return { planId: plan.planId, status: "SUBMITTED", taskId: task.taskId, retried: retrying, retryAllowed: false };
         } catch {
           await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "UNKNOWN");
           throw new Error("Drama 生图提交状态未能确认；仅可查询原任务，禁止重新提交");
@@ -1110,16 +1141,18 @@ export async function getMcpTools(): Promise<McpTool[]> {
       if (planRecord.status === "PREPARED" || planRecord.status === "APPROVED") {
         return { planId: plan.planId, status: planRecord.status, taskId: null, retryAllowed: false };
       }
-      const task = (await mediaTasks.status(directory, [plan.planId], false))[0];
+      const taskId = planRecord.upstreamTaskId ?? plan.planId;
+      const task = (await mediaTasks.status(directory, [taskId], false))[0];
       const taskState = task?.state ?? "interrupted";
       const files = recordValue(task?.result).data;
       const image = Array.isArray(files) ? recordValue(files[0]) : {};
       const outputPath = typeof image.path === "string" ? image.path : "";
+      const failureData = recordValue(recordValue(task?.result).data);
       if (taskState === "succeeded" && outputPath) {
         try {
           const completed = await finishPlan(plan, outputPath);
           await callControl(connection.id, "openDramaCanvas", { projectId: plan.projectId, episodeId: plan.episodeId }, signal, directory);
-          await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "SUCCEEDED", { upstreamTaskId: plan.planId, outputPath });
+          await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "SUCCEEDED", { upstreamTaskId: taskId, outputPath });
           return { planId: plan.planId, status: "SUCCEEDED", outputPath, assetId: completed.asset.id,
             imageVersionId: completed.imageVersion.id, g2ReviewId: completed.review.id, retryAllowed: false };
         } catch {
@@ -1131,11 +1164,16 @@ export async function getMcpTools(): Promise<McpTool[]> {
         await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "UNKNOWN", { upstreamTaskId: plan.planId });
         throw new Error("图片任务显示成功但没有可核验的输出路径；禁止重新提交");
       }
-      if (taskState === "interrupted") await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "UNKNOWN", { upstreamTaskId: plan.planId });
-      else if (taskState === "running") await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "SUBMITTED", { upstreamTaskId: plan.planId });
-      else if (taskState === "failed" || taskState === "cancelled") await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "FAILED", { upstreamTaskId: plan.planId });
+      if (taskState === "interrupted" && failureData.code === "GPT_IMAGE_ACCOUNT_ID_REQUIRED" && !outputPath) {
+        await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "FAILED", { upstreamTaskId: taskId });
+      }
+      else if (taskState === "interrupted") await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "UNKNOWN", { upstreamTaskId: taskId });
+      else if (taskState === "running") await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "SUBMITTED", { upstreamTaskId: taskId });
+      else if (taskState === "failed" || taskState === "cancelled") await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "FAILED", { upstreamTaskId: taskId });
       const latest = await nativeGptImage.getNativeGptImagePlan(plan.planId);
-      return { planId: plan.planId, status: latest.status, taskState, taskId: plan.planId, retryAllowed: false };
+      return { planId: plan.planId, status: latest.status, taskState, taskId,
+        retryAllowed: personalMode && ["failed", "interrupted"].includes(taskState)
+          && failureData.code === "GPT_IMAGE_ACCOUNT_ID_REQUIRED" && !outputPath };
     }
     let current = await readPlanTask(plan);
     let task = recordValue(current.status.task);
@@ -1193,7 +1231,10 @@ export async function getMcpTools(): Promise<McpTool[]> {
         await nativeGptImage.transitionNativeGptImagePlan(plan.planId, "CANCELLED");
         throw new Error("检测到新输入连线，计划失效；禁止提交参考媒体");
       }
-      if (!(await getSubscriptionStatus()).authenticated) throw new Error("GPT 会员生图授权当前不可用，未提交任务");
+      const auth = await getSubscriptionStatus();
+      if (personalMode ? !auth.imageGenerationSupported : !auth.authenticated) {
+        throw new Error(auth.imageGenerationBlocker || "GPT 会员生图授权当前不可用，未提交任务");
+      }
       await nativeGptImage.claimNativeGptImagePlan(plan.planId);
       try {
         await callNodeTool(plan.nodeId, "node:generateImage");

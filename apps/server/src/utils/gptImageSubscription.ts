@@ -49,7 +49,7 @@ function accountId(token: string) {
   const auth = decodeJwtPayload(token)["https://api.openai.com/auth"];
   if (!auth || typeof auth !== "object" || Array.isArray(auth)) return "";
   const value = (auth as Record<string, unknown>).chatgpt_account_id;
-  return typeof value === "string" ? value : "";
+  return typeof value === "string" && value.trim() === value ? value : "";
 }
 function email(token: string) {
   const value = decodeJwtPayload(token).email;
@@ -161,7 +161,7 @@ async function storeTokenResponse(body: Record<string, unknown>, clientId: strin
   if (!subject || prior?.subject && prior.subject !== subject) throw new Error("重新授权返回了不同的 ChatGPT 账户");
   const value: AuthRecord = { accessToken, refreshToken, expiresAt: Date.now() + (Number(body.expires_in) || 3600) * 1000,
     authorizedAt: prior ? prior.authorizedAt : Date.now(),
-    accountId: accountId(accessToken), email: typeof claims.email === "string" ? claims.email : prior?.email ?? email(accessToken),
+    accountId: accountId(accessToken) || accountId(idToken), email: typeof claims.email === "string" ? claims.email : prior?.email ?? email(accessToken),
     clientId, idToken, scopes, subject };
   if (!value.accessToken || !value.refreshToken) throw new Error("OAuth 响应缺少 access_token 或 refresh_token");
   await writeAuth(value);
@@ -272,7 +272,8 @@ export async function generateSubscriptionImage(request: Input, signal?: AbortSi
   const images = request.images ?? [];
   if (images.length > 5) throw new Error("最多选择 5 张参考图");
   const auth = await freshAuth();
-  if (!auth.accountId) throw new Error("该 ChatGPT 授权不包含当前图片接口要求的账户信息，已阻止发送图片请求");
+  if (!auth.accountId) throw Object.assign(new Error("该 ChatGPT 授权不包含当前图片接口要求的账户信息，已阻止发送图片请求"),
+    { code: "GPT_IMAGE_ACCOUNT_ID_REQUIRED", status: 503 });
   const controller = signal ? AbortSignal.any([signal, AbortSignal.timeout(180000)]) : AbortSignal.timeout(180000);
   try {
     const response = await fetch(images.length ? editsUrl : generationUrl, {
@@ -308,11 +309,15 @@ export function getSubscriptionStatus() {
     const personalMode = isLocalPersonalImageMode();
     const authenticated = Boolean(auth);
     const enabled = personalMode && authenticated;
-    return { authenticated: Boolean(auth), email: auth?.email ?? "", expiresAt: auth?.expiresAt ?? null,
+    const accountIdAvailable = Boolean(auth?.accountId);
+    const imageGenerationSupported = enabled && accountIdAvailable;
+    const imageGenerationBlocker = !personalMode ? "GPT 会员图片执行仅在明确开启的个人本地模式中可用" :
+      !authenticated ? "请在当前本机完成独立 ChatGPT 会员授权" :
+      !accountIdAvailable ? "授权已连接，但缺少图片接口所需的账户信息；请重新授权并刷新状态" : "";
+    return { authenticated: Boolean(auth), accountIdAvailable, email: auth?.email ?? "", expiresAt: auth?.expiresAt ?? null,
       accessTokenExpired: Boolean(auth && auth.expiresAt <= Date.now()), authorizedAt: auth?.authorizedAt ?? null, model: defaultModel,
       aspectRatios: ["1:1", "16:9", "9:16"], quality: "auto" as const,
-      imageGenerationSupported: enabled,
-      imageGenerationBlocker: enabled ? "" : !personalMode ? "GPT 会员图片执行仅在明确开启的个人本地模式中可用" : "请在当前本机完成独立 ChatGPT 会员授权" };
+      imageGenerationSupported, imageGenerationBlocker };
   });
 }
 
@@ -334,7 +339,8 @@ export async function startSubscriptionLogin() {
   for (const [key, value] of pending) if (value.expiresAt < Date.now()) pending.delete(key);
   const url = new URL(authUrl);
   const fields: Record<string, string> = { client_id: clientId, response_type: "code", redirect_uri: redirectUri, scope: authScope,
-    resource, state, nonce, code_challenge: challenge, code_challenge_method: "S256", ext_agent_host_id: hostId };
+    resource, state, nonce, code_challenge: challenge, code_challenge_method: "S256", ext_agent_host_id: hostId,
+    id_token_add_organizations: "true" };
   if (dynamicRegistration) fields.agent_name_hint = agentNameHint;
   else {
     if (prior?.idToken) fields.id_token_hint = prior.idToken;

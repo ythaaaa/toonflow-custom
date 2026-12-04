@@ -466,7 +466,7 @@ export function connectSqlite(file: string): AdminDatabase {
           if (!current) throw rejected;
           if (["SUCCEEDED", "FAILED", "CANCELLED"].includes(current.status)) return current.status === status;
           const allowed: Record<string, NativeGptImagePlanStatus[]> = {
-            PREPARED: ["CANCELLED"], APPROVED: ["CANCELLED"], EXECUTING: ["SUBMITTED", "UNKNOWN", "SUCCEEDED", "FAILED"],
+            PREPARED: ["CANCELLED"], APPROVED: ["CANCELLED"], EXECUTING: ["EXECUTING", "SUBMITTED", "UNKNOWN", "SUCCEEDED", "FAILED"],
             SUBMITTED: ["SUBMITTED", "UNKNOWN", "SUCCEEDED", "FAILED", "CANCELLED"],
             UNKNOWN: ["SUBMITTED", "UNKNOWN", "SUCCEEDED", "FAILED", "CANCELLED"],
           };
@@ -485,6 +485,22 @@ export function connectSqlite(file: string): AdminDatabase {
           const changed = db.update(sqliteNativeGptImagePlan).set({ status, updatedAt: now,
             ...(details.upstreamTaskId ? { upstreamTaskId: details.upstreamTaskId } : {}), ...(details.outputPath ? { outputPath: details.outputPath } : {}) })
             .where(eq(sqliteNativeGptImagePlan.planId, planId)).returning({ planId: sqliteNativeGptImagePlan.planId }).get();
+          if (!changed) throw rejected;
+          return true;
+        }).immediate();
+      } catch (error) { if (error === rejected) return false; throw error; }
+    },
+    async retryFailedNativeGptImagePlan(planId, bindingHash, upstreamTaskId, now) {
+      const rejected = Symbol("retryRejected");
+      try {
+        return client.transaction(() => {
+          const current = db.select().from(sqliteNativeGptImagePlan).where(eq(sqliteNativeGptImagePlan.planId, planId)).get();
+          const quota = db.select().from(sqliteNativeGptImageQuota).where(eq(sqliteNativeGptImageQuota.id, 1)).get();
+          if (!current || current.status !== "FAILED" || current.payload.bindingHash !== bindingHash
+            || current.upstreamTaskId !== upstreamTaskId || current.outputPath || quota?.activePlanId) throw rejected;
+          const changed = db.update(sqliteNativeGptImagePlan).set({ status: "PREPARED", upstreamTaskId: null, outputPath: null, updatedAt: now })
+            .where(and(eq(sqliteNativeGptImagePlan.planId, planId), eq(sqliteNativeGptImagePlan.status, "FAILED")))
+            .returning({ planId: sqliteNativeGptImagePlan.planId }).get();
           if (!changed) throw rejected;
           return true;
         }).immediate();

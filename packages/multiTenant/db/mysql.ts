@@ -551,7 +551,7 @@ export function connectMysql(config: Extract<DataSource, { provider: "mysql" }>[
           if (!current) throw rejected;
           if (["SUCCEEDED", "FAILED", "CANCELLED"].includes(current.status)) return current.status === status;
           const allowed: Record<string, NativeGptImagePlanStatus[]> = {
-            PREPARED: ["CANCELLED"], APPROVED: ["CANCELLED"], EXECUTING: ["SUBMITTED", "UNKNOWN", "SUCCEEDED", "FAILED"],
+            PREPARED: ["CANCELLED"], APPROVED: ["CANCELLED"], EXECUTING: ["EXECUTING", "SUBMITTED", "UNKNOWN", "SUCCEEDED", "FAILED"],
             SUBMITTED: ["SUBMITTED", "UNKNOWN", "SUCCEEDED", "FAILED", "CANCELLED"],
             UNKNOWN: ["SUBMITTED", "UNKNOWN", "SUCCEEDED", "FAILED", "CANCELLED"],
           };
@@ -569,6 +569,21 @@ export function connectMysql(config: Extract<DataSource, { provider: "mysql" }>[
           const [changed] = await tx.update(mysqlNativeGptImagePlan).set({ status, updatedAt: now,
             ...(details.upstreamTaskId ? { upstreamTaskId: details.upstreamTaskId } : {}), ...(details.outputPath ? { outputPath: details.outputPath } : {}) })
             .where(eq(mysqlNativeGptImagePlan.planId, planId));
+          if (changed.affectedRows !== 1) throw rejected;
+          return true;
+        });
+      } catch (error) { if (error === rejected) return false; throw error; }
+    },
+    async retryFailedNativeGptImagePlan(planId, bindingHash, upstreamTaskId, now) {
+      const rejected = Symbol("retryRejected");
+      try {
+        return await db.transaction(async tx => {
+          const [current] = await tx.select().from(mysqlNativeGptImagePlan).where(eq(mysqlNativeGptImagePlan.planId, planId)).limit(1).for("update");
+          const [quota] = await tx.select().from(mysqlNativeGptImageQuota).where(eq(mysqlNativeGptImageQuota.id, 1)).limit(1).for("update");
+          if (!current || current.status !== "FAILED" || current.payload.bindingHash !== bindingHash
+            || current.upstreamTaskId !== upstreamTaskId || current.outputPath || quota?.activePlanId) throw rejected;
+          const [changed] = await tx.update(mysqlNativeGptImagePlan).set({ status: "PREPARED", upstreamTaskId: null, outputPath: null, updatedAt: now })
+            .where(and(eq(mysqlNativeGptImagePlan.planId, planId), eq(mysqlNativeGptImagePlan.status, "FAILED")));
           if (changed.affectedRows !== 1) throw rejected;
           return true;
         });

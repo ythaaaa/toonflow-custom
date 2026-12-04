@@ -259,6 +259,18 @@ export async function transitionNativeGptImagePlan(planId: string, status: Nativ
   return getNativeGptImagePlan(planId);
 }
 
+export async function retryFailedNativeGptImagePlan(planId: string, upstreamTaskId: string) {
+  if (!isNativeGptImagePersonalMode()) fail("仅个人本地模式允许恢复未提交的图片任务", 403);
+  const record = await getNativeGptImagePlan(planId);
+  if (record.status !== "FAILED" || record.outputPath || record.upstreamTaskId !== upstreamTaskId) {
+    fail("图片计划已变化或存在输出，不能安全恢复", 409);
+  }
+  if (!await multiTenant.retryFailedNativeGptImagePlan(planId, record.payload.bindingHash, upstreamTaskId, Date.now())) {
+    fail("图片计划或全局执行槽已变化，不能安全恢复", 409);
+  }
+  return getNativeGptImagePlan(planId);
+}
+
 export async function getNativeGptImageQuota() {
   assertNativeGptImageEnabled();
   return multiTenant.getNativeGptImageQuota();

@@ -439,7 +439,8 @@ async function execute(task: MediaTask, resume: boolean) {
       await locked(task.key, async () => {
         if (record.state !== "running") return;
         const notSubmitted = isMediaNotSubmitted(cause);
-        record.state = notSubmitted || (cause as { code?: string } | null)?.code === "MEDIA_TASK_FAILED" ? "failed" : "interrupted";
+        const causeCode = (cause as { code?: string } | null)?.code;
+        record.state = notSubmitted || causeCode === "MEDIA_TASK_FAILED" || causeCode === "GPT_IMAGE_ACCOUNT_ID_REQUIRED" ? "failed" : "interrupted";
         const result = errorFromCause(cause);
         const data = result.data && typeof result.data === "object" && !Array.isArray(result.data)
           ? result.data as { code?: string; rawMessage?: string } : null;

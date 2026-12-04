@@ -4,6 +4,7 @@ import http from "@/lib/http";
 
 export type GptImageSubscriptionStatus = {
   authenticated: boolean;
+  accountIdAvailable: boolean;
   email: string;
   expiresAt: number | null;
   accessTokenExpired: boolean;
@@ -17,6 +18,7 @@ export type GptImageSubscriptionStatus = {
 
 const emptyStatus: GptImageSubscriptionStatus = {
   authenticated: false,
+  accountIdAvailable: false,
   email: "",
   expiresAt: null,
   accessTokenExpired: false,

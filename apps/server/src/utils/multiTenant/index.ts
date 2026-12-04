@@ -182,6 +182,10 @@ export async function transitionNativeGptImagePlan(planId: string, status: Nativ
   return accessControl(() => control.transitionNativeGptImagePlan(planId, status, now, details));
 }
 
+export async function retryFailedNativeGptImagePlan(planId: string, bindingHash: string, upstreamTaskId: string, now: number) {
+  return accessControl(() => control.retryFailedNativeGptImagePlan(planId, bindingHash, upstreamTaskId, now));
+}
+
 export async function getNativeGptImageQuota() {
   return accessControl(() => control.getNativeGptImageQuota());
 }
