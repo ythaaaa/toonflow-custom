@@ -30,7 +30,7 @@ const directory = join(dirname(conf.path), "gptImageSubscription");
 const authPath = join(directory, "auth.json");
 const hostIdPath = join(directory, "hostId");
 const registrationPath = join(directory, "registration.json");
-type AuthRecord = { accessToken: string; refreshToken: string; expiresAt: number; accountId?: string; email: string; clientId?: string; idToken?: string; scopes?: string[]; subject?: string };
+type AuthRecord = { accessToken: string; refreshToken: string; expiresAt: number; authorizedAt?: number; accountId?: string; email: string; clientId?: string; idToken?: string; scopes?: string[]; subject?: string };
 type LoginAttempt = { verifier: string; nonce: string; redirectUri: string; clientId: string; dynamicRegistration: boolean; expiresAt: number };
 type Input = { model: string; prompt: string; ratio?: string; size?: string; quality?: string; images?: MediaInput[] };
 const pending = new Map<string, LoginAttempt>();
@@ -116,6 +116,7 @@ async function readAuth(): Promise<AuthRecord | undefined> {
       value.accountId !== undefined && typeof value.accountId !== "string")
     throw new Error("GPT Image 授权记录格式无效");
   return { accessToken: value.accessToken, refreshToken: value.refreshToken, expiresAt: value.expiresAt,
+    authorizedAt: typeof value.authorizedAt === "number" ? value.authorizedAt : undefined,
     accountId: typeof value.accountId === "string" ? value.accountId : undefined, email: typeof value.email === "string" ? value.email : "",
     clientId: typeof value.clientId === "string" ? value.clientId : undefined,
     idToken: typeof value.idToken === "string" ? value.idToken : undefined,
@@ -159,6 +160,7 @@ async function storeTokenResponse(body: Record<string, unknown>, clientId: strin
   if (!scopes.includes("chatgpt.tokens.use.direct")) throw new Error("ChatGPT 授权未包含计划图片服务所需权限");
   if (!subject || prior?.subject && prior.subject !== subject) throw new Error("重新授权返回了不同的 ChatGPT 账户");
   const value: AuthRecord = { accessToken, refreshToken, expiresAt: Date.now() + (Number(body.expires_in) || 3600) * 1000,
+    authorizedAt: prior ? prior.authorizedAt : Date.now(),
     accountId: accountId(accessToken), email: typeof claims.email === "string" ? claims.email : prior?.email ?? email(accessToken),
     clientId, idToken, scopes, subject };
   if (!value.accessToken || !value.refreshToken) throw new Error("OAuth 响应缺少 access_token 或 refresh_token");
@@ -303,10 +305,14 @@ function isLocalPersonalImageMode() {
 
 export function getSubscriptionStatus() {
   return readAuth().then(auth => {
-    const enabled = isLocalPersonalImageMode() && Boolean(auth);
-    return { authenticated: Boolean(auth), email: auth?.email ?? "", expiresAt: auth?.expiresAt ?? null, model: defaultModel,
+    const personalMode = isLocalPersonalImageMode();
+    const authenticated = Boolean(auth);
+    const enabled = personalMode && authenticated;
+    return { authenticated: Boolean(auth), email: auth?.email ?? "", expiresAt: auth?.expiresAt ?? null,
+      accessTokenExpired: Boolean(auth && auth.expiresAt <= Date.now()), authorizedAt: auth?.authorizedAt ?? null, model: defaultModel,
       aspectRatios: ["1:1", "16:9", "9:16"], quality: "auto" as const,
-      imageGenerationSupported: enabled, imageGenerationBlocker: enabled ? "" : "GPT 会员图片执行仅在明确开启的个人本地模式中可用" };
+      imageGenerationSupported: enabled,
+      imageGenerationBlocker: enabled ? "" : !personalMode ? "GPT 会员图片执行仅在明确开启的个人本地模式中可用" : "请在当前本机完成独立 ChatGPT 会员授权" };
   });
 }
 

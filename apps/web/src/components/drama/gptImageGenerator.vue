@@ -1,6 +1,6 @@
 <template>
   <div class="gptImagePanel">
-    <div class="gptImageAuth"><span>GPT 会员授权：{{ statusState === "loading" ? "读取中…" : statusState === "error" ? "状态暂不可用" : status.authenticated ? `已连接${status.email ? ` · ${status.email}` : ""}` : "未授权" }}</span><el-button v-if="statusState === 'ready' && !status.authenticated" size="small" :loading="authBusy" @click="authorize">独立 ChatGPT 授权</el-button><el-button v-else-if="statusState === 'ready' && status.authenticated" size="small" @click="logout">退出授权</el-button></div>
+    <gptImageSubscriptionAuth compact />
     <el-input :modelValue="prompt" type="textarea" :rows="4" resize="vertical" placeholder="输入图片提示词；可以根据当前人物、场景或镜头内容自动填写后再修改。" @update:modelValue="emit('update:prompt', $event)" />
     <div class="gptImageOptions">
       <el-select :modelValue="aspectRatio" aria-label="生图画幅" @update:modelValue="emit('update:aspectRatio', $event)"><el-option label="1:1 方形" value="1:1" /><el-option label="16:9 横屏" value="16:9" /><el-option label="9:16 竖屏" value="9:16" /></el-select>
@@ -22,8 +22,8 @@
       <div><span>会员授权</span><b>{{ statusState === "loading" ? "读取中…" : statusState === "error" ? "状态暂不可用" : status.authenticated ? "已连接" : "未授权" }}</b></div>
       <div><span>本次参考图</span><b>{{ selectedReferenceOptions.length ? selectedReferenceOptions.map(item => item.label).join("、") : "无" }}</b></div>
       <div v-if="planNodeId"><span>MCP Plan</span><b>{{ planStatus?.status || "读取中或未准备" }}</b><el-button text size="small" @click="refreshPlanStatus">刷新</el-button></div>
-      <div v-if="planNodeId"><span>创作者审批</span><b>{{ planStatus?.approvalStatus || "待查询" }}</b></div>
-      <div><span>执行许可</span><b>{{ statusState === "ready" && status.imageGenerationSupported ? planNodeId ? "仅限已批准的 MCP Plan" : "可用" : "已禁用" }}</b></div>
+      <div v-if="planNodeId"><span>{{ planStatus?.personalMode ? "执行方式" : "创作者审批" }}</span><b>{{ planStatus?.approvalStatus || "待查询" }}</b></div>
+      <div><span>执行许可</span><b>{{ statusState === "ready" && status.imageGenerationSupported ? planNodeId ? planStatus?.personalMode ? "无需逐张审批，由 Codex 本地执行" : planStatus ? "仅限已批准的 MCP Plan" : "读取计划状态" : "可用" : "已禁用" }}</b></div>
       <div class="confirmedPrompt"><span>生图提示词</span><p>{{ prompt || "请输入提示词" }}</p></div>
     </section>
     <div class="gptImageActions"><el-button type="primary" :disabled="!!planNodeId || statusState !== 'ready' || !status.authenticated || !status.imageGenerationSupported || !prompt.trim() || generating || saving || referenceUploading" :loading="generating || saving" @click="generate">{{ generating ? "正在生成…" : saving ? "正在保存素材…" : generatedImage ? "重新生成" : selectedReferenceIds.length ? "参考图编辑" : "生成图片" }}</el-button><span v-if="generating">请求已提交，等待订阅服务返回图片。</span><span v-else-if="generatedImage && generatedPersisted">生成成功，已保存到项目素材库。</span><span v-else-if="generatedImage && saving">图片已生成，正在保存关联信息。</span><span v-else-if="generatedImage">图片已生成，但项目关联尚未保存；请检查工作区权限后重试。</span><span v-else>模型 {{ status.model || "读取中" }}；质量请求为 auto。</span></div>
@@ -34,11 +34,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onScopeDispose, ref, watch } from "vue";
+import { computed, onScopeDispose, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 import http from "@/lib/http";
+import { useGptImageSubscription } from "@/lib/gptImageSubscription";
 import useWorkspaceFiles from "@/lib/workspaceFiles";
 import type { DramaAsset } from "@/lib/dramaWorkspace";
+import gptImageSubscriptionAuth from "@/components/gptImageSubscriptionAuth.vue";
 
 type ReferenceOption = { id: string; label: string; referencePath: string; source?: string; kind?: "asset" | "character" | "legacy"; referenceId?: string };
 type GeneratedImage = { path: string; mimeType: string; prompt: string; aspectRatio: string; modelId: string; referenceAssetIds: string[]; width?: number; height?: number };
@@ -66,10 +68,8 @@ const emit = defineEmits<{
   useImage: [path: string];
 }>();
 
-const status = ref({ authenticated: false, email: "", expiresAt: null as number | null, model: "gpt-image-2", aspectRatios: ["1:1", "16:9", "9:16"], quality: "auto", imageGenerationSupported: false, imageGenerationBlocker: "图片生成能力尚未确认" });
-const planStatus = ref<{ status: string; planId: string | null; approvalStatus: string }>();
-const statusState = ref<"loading" | "ready" | "error">("loading");
-const authBusy = ref(false);
+const { status, statusState, refreshStatus } = useGptImageSubscription();
+const planStatus = ref<{ status: string; planId: string | null; approvalStatus: string; personalMode: boolean }>();
 const generating = ref(false);
 const referenceUploading = ref(false);
 const selectedReferenceIds = ref<string[]>([]);
@@ -108,7 +108,6 @@ watch(() => referenceOptions.value.map(item => item.id), availableIds => {
   const available = new Set(availableIds);
   selectedReferenceIds.value = selectedReferenceIds.value.filter(id => available.has(id));
 }, { immediate: true, deep: true });
-onMounted(refreshStatus);
 watch(() => [props.projectId, props.directory, props.planNodeId] as const, () => { void refreshPlanStatus(); }, { immediate: true });
 async function refreshPlanStatus() {
   planStatus.value = undefined;
@@ -117,37 +116,10 @@ async function refreshPlanStatus() {
   try {
     const params = new URLSearchParams({ projectId, directory, nodeId: planNodeId });
     planStatus.value = await http<typeof planStatus.value>({ method: "GET", url: `/api/nativeGptImage/nodeStatus?${params}`, timeout: 10000 });
-  } catch { planStatus.value = { status: "状态不可用", planId: null, approvalStatus: "待查询" }; }
+  } catch { planStatus.value = { status: "状态不可用", planId: null, approvalStatus: "待查询", personalMode: false }; }
 }
 onScopeDispose(() => releasePreview?.());
 
-async function refreshStatus() {
-  statusState.value = "loading";
-  try {
-    status.value = await http<typeof status.value>({ method: "GET", url: "/api/gptImage/status", timeout: 10000 });
-    statusState.value = "ready";
-  } catch { statusState.value = "error"; }
-}
-async function authorize() {
-  const popup = window.open("about:blank", "toonflow_gpt_image_auth");
-  if (!popup) { ElMessage.error("浏览器阻止了授权窗口，请允许弹出窗口后重试"); return; }
-  authBusy.value = true;
-  try {
-    const { url } = await http<{ url: string }>({ method: "POST", url: "/api/gptImage/login", timeout: 10000 });
-    popup.location.href = url;
-    for (let attempt = 0; attempt < 300; attempt++) {
-      await new Promise(resolve => setTimeout(resolve, 2000));
-      await refreshStatus();
-      if (status.value.authenticated) { ElMessage.success("GPT 会员生图授权已连接"); return; }
-    }
-    ElMessage.warning("尚未检测到授权完成，请完成登录后重试状态检查");
-  } catch (error) { popup.close(); ElMessage.error(error instanceof Error ? error.message : "启动 ChatGPT 授权失败"); }
-  finally { authBusy.value = false; }
-}
-async function logout() {
-  try { await http({ method: "POST", url: "/api/gptImage/logout", timeout: 10000 }); await refreshStatus(); ElMessage.success("已退出 GPT 会员生图授权"); }
-  catch (error) { ElMessage.error(error instanceof Error ? error.message : "退出授权失败"); }
-}
 function imageMimeType(path: string) {
   const extension = path.toLowerCase().split(".").at(-1);
   return extension === "png" ? "image/png" : extension === "jpg" || extension === "jpeg" ? "image/jpeg" : extension === "webp" ? "image/webp" : "";
@@ -263,8 +235,7 @@ async function generate() {
 
 <style lang="scss" scoped>
 .gptImagePanel { display: grid; gap: 10px; width: 100%; padding: 12px; border: 1px solid var(--el-border-color-lighter); border-radius: 6px; }
-.gptImageAuth, .gptImageActions, .gptImageUpload { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.gptImageAuth { justify-content: space-between; font-size: 13px; }
+.gptImageActions, .gptImageUpload { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .gptImageOptions { display: grid; gap: 8px; }
 .selectedReferences { display: grid; gap: 6px; }
 .selectedReference { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border: 1px solid var(--el-border-color-lighter); border-radius: 5px; }

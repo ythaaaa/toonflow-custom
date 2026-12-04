@@ -14,6 +14,7 @@
             <el-text class="providerId" size="small" type="info" :title="item.fileName">{{ item.fileName }}</el-text>
           </div>
         </div>
+        <gptImageSubscriptionAuth v-if="item.id === 'gptImageSubscription'" />
         <el-alert v-if="item.loadError" :title="item.loadError" type="error" :closable="false" showIcon />
         <div class="providerFooter">
           <div class="providerMeta">
@@ -50,6 +51,7 @@ import type { MediaProvider } from "@toonflow/provider-web/types";
 import { saveSettings } from "@/stores/settings";
 import { invalidateNodeModels } from "@toonflow/nodes-scaffold/nodeAi";
 import toonflowProviderCard from "../../toonflowProviderCard.vue";
+import gptImageSubscriptionAuth from "@/components/gptImageSubscriptionAuth.vue";
 
 defineProps<{ visible?: boolean }>();
 const mediaProviderDialog = shallowRef<Component>();
