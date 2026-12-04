@@ -1267,6 +1267,7 @@ export async function getMcpTools(): Promise<McpTool[]> {
       const result = await callControl(connection.id, "getCanvasNodes", canvasOperationArgs("getCanvasNodes", {
         canvasId: target.canvasId, nodeIds: [nodeId], fields: ["label", "type", "data", "outputs"],
         dataKeys: ["prompt", "promptModel", "mediaTask", "dramaBinding"],
+        textLimit: 4000,
       }) as Record<string, unknown>, signal, directory);
       const nodes = controlDetails(result).nodes;
       return Array.isArray(nodes) ? recordValue(nodes[0]) : {};
@@ -1309,20 +1310,62 @@ export async function getMcpTools(): Promise<McpTool[]> {
         throw new Error(`节点已有任务、未知状态或输出，拒绝重复提交：${requested.nodeId}`);
       }
       if (!model) throw new Error(`H3 视频模型不在节点当前能力列表中：${requested.nodeId}`);
-      const references = Array.isArray(modelDetails.references) ? modelDetails.references.map(recordValue) : [];
-      const mediaReferences = references.filter(item => ["IMAGE", "VIDEO", "AUDIO"].includes(String(item.dataType)));
-      if (!mediaReferences.some(item => item.dataType === "IMAGE")) throw new Error(`AutoDL H3 节点至少需要一张 Drama 参考图片：${requested.nodeId}`);
       const matchingModes = Array.isArray(modelDetails.matchingModes) ? modelDetails.matchingModes : [];
       if (!matchingModes.some(mode => JSON.stringify(mode) === JSON.stringify(snapshot.config.mode))) {
         throw new Error(`AutoDL H3 当前引用类型或数量与节点模式不匹配：${requested.nodeId}`);
       }
+      const edgeRecords = Array.isArray(snapshot.edges.edges) ? snapshot.edges.edges.map(recordValue) : [];
+      const imageEdges = edgeRecords.filter(edge => edge.sourceHandle === "image" && edge.targetHandle === "in");
+      const references = Array.isArray(segment.referenceInputs)
+        ? segment.referenceInputs.map(recordValue).sort((left, right) => Number(left.order) - Number(right.order)) : [];
+      const projectAssets = Array.isArray(projectData.project.assets) ? projectData.project.assets : [];
+      const referenceBindings = references.map(input => {
+        const asset = projectAssets.find(item => item.id === input.assetId);
+        return { input, asset, sourceNodeId: typeof asset?.sourceNodeId === "string" ? asset.sourceNodeId : "" };
+      });
+      const sourceNodeIds = [...new Set(referenceBindings.map(item => item.sourceNodeId).filter(Boolean))];
+      const sourceNodeResult = sourceNodeIds.length ? await callControl(connection.id, "getCanvasNodes", canvasOperationArgs("getCanvasNodes", {
+        canvasId: target.canvasId, nodeIds: sourceNodeIds, fields: ["label", "type", "outputs"],
+      }) as Record<string, unknown>, signal, directory) : null;
+      const sourceNodeDetails = sourceNodeResult ? controlDetails(sourceNodeResult) : {};
+      const sourceNodes = Array.isArray(sourceNodeDetails.nodes) ? sourceNodeDetails.nodes.map(recordValue) : [];
+      const sourceNodesById = new Map(sourceNodes.map(node => [String(node.id ?? ""), node]));
+      const blockers: string[] = [];
+      const connectedNodeIds = imageEdges.map(edge => String(edge.source ?? ""));
+      const expectedNodeIds = referenceBindings.map(item => item.sourceNodeId);
+      if (!references.length) blockers.push("Drama 视频片段没有按顺序登记图片参考资产");
+      if (connectedNodeIds.length !== references.length || expectedNodeIds.some((nodeId, index) => nodeId !== connectedNodeIds[index])) {
+        blockers.push("H3 图片输入连线顺序与 Drama 参考资产顺序不一致");
+      }
+      const referenceOrder = referenceBindings.map(({ input, asset, sourceNodeId }, index) => {
+        const sourceNode = sourceNodesById.get(sourceNodeId) ?? {};
+        const imageOutput = recordValue(recordValue(sourceNode.outputs).image);
+        const imageValue = recordValue(imageOutput.value);
+        const outputPath = typeof imageValue.url === "string" ? imageValue.url : "";
+        const edgeConnected = imageEdges.some(edge => edge.source === sourceNodeId);
+        const assetPath = typeof asset?.referencePath === "string" ? asset.referencePath : "";
+        const available = !!asset && edgeConnected && imageOutput.dataType === "IMAGE" && !!outputPath && (!assetPath || assetPath === outputPath);
+        if (!asset) blockers.push(`Drama 参考资产不存在：${String(input.assetId ?? "")}`);
+        else if (!edgeConnected) blockers.push(`图片资产未连接到 H3 节点：${asset.name}`);
+        else if (!outputPath || imageOutput.dataType !== "IMAGE") blockers.push(`图片资产尚无有效图像输出：${asset.name}`);
+        else if (assetPath && assetPath !== outputPath) blockers.push(`图片资产路径与节点输出不一致：${asset.name}`);
+        return {
+          order: Number(input.order) || index + 1, dataType: "IMAGE", label: String(asset?.name ?? input.role ?? "图片参考"),
+          sourceNodeId, path: outputPath || null, available,
+        };
+      });
       const other = recordValue(snapshot.config.other);
+      const modeEntries = Array.isArray(snapshot.config.mode) ? snapshot.config.mode : [snapshot.config.mode];
+      const imageMode = modeEntries.find(value => typeof value === "string" && value.startsWith("imageReference:"));
+      const allowedImageCount = typeof imageMode === "string" ? Number(imageMode.split(":")[1]) : 0;
+      if (!imageMode || !Number.isSafeInteger(allowedImageCount) || references.length > allowedImageCount) {
+        blockers.push("图片参考数量超出当前 H3 工作流模式允许范围");
+      }
       const config = {
         providerId: snapshot.config.providerId, modelId: snapshot.config.modelId, duration: snapshot.config.duration,
         resolution: snapshot.config.resolution, ratio: snapshot.config.ratio, mode: snapshot.config.mode,
         generateAudio: snapshot.config.generateAudio, other: snapshot.config.other,
       };
-      const edgeRecords = Array.isArray(snapshot.edges.edges) ? snapshot.edges.edges : [];
       const preview = {
         nodeId: requested.nodeId, videoSegmentId: segment.id, name: segment.name, prompt,
         providerId: String(snapshot.config.providerId), provider: String(model.providerLabel ?? "AutoDL ComfyUI"),
@@ -1333,9 +1376,9 @@ export async function getMcpTools(): Promise<McpTool[]> {
         megapixels: typeof other.megapixels === "number" ? other.megapixels : null,
         upscale: typeof other.upscale === "number" ? other.upscale : null,
         ratio: String(other.aspectRatio ?? snapshot.config.ratio ?? "16:9"),
-        referenceCount: mediaReferences.length,
-        referenceOrder: mediaReferences.map((item, index) => ({ order: Number(item.order) || index + 1,
-          dataType: String(item.dataType), label: String(item.label ?? item.source ?? item.dataType) })),
+        referenceCount: referenceOrder.length,
+        availableReferenceCount: referenceOrder.filter(item => item.available).length,
+        referenceOrder, blockers,
       };
       const fingerprint = createHash("sha256").update(JSON.stringify({ preview, config, status: snapshot.status.status, task, outputs, edges: edgeRecords })).digest("hex");
       return { ...preview, fingerprint };
@@ -1373,12 +1416,14 @@ export async function getMcpTools(): Promise<McpTool[]> {
         items.push(preview);
       }
       const pendingGates = review.gates.filter(item => item.status !== "已通过").map(item => ({ gate: item.gate, status: item.status }));
-      return { items, pendingGates, readyForBatch: pendingGates.length === 0, submitsTask: false };
+      const blockers = items.flatMap(item => item.blockers.map(blocker => `${item.name}: ${blocker}`));
+      return { items, pendingGates, blockers, readyForBatch: pendingGates.length === 0 && blockers.length === 0, submitsTask: false };
     }
     const collect = async () => {
       const projectData = await loadReviewedProject();
       const items = [];
       for (const requested of args.items) items.push(await inspectOne(requested, projectData));
+      if (items.some(item => item.blockers.length)) throw new Error("H3 视频批次存在未就绪图片参考，请先完成图像回写与绑定");
       return items;
     };
     const prepared = await collect();

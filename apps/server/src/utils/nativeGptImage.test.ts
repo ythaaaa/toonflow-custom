@@ -7,7 +7,7 @@ import { createDramaAsset, createDramaAssetImageVersion, createDramaProject, cre
 import { openDatabase } from "@toonflow/multi-tenant-db";
 import type { AdminDatabase, NativeGptImagePlanPayload } from "@toonflow/multi-tenant-db";
 import conf from "@/utils/conf";
-import { isNativeGptImageProjectRegistered, nativeGptImageBindingHash } from "@/utils/nativeGptImage";
+import { isNativeGptImagePersonalMode, isNativeGptImageProjectRegistered, nativeGptImageBindingHash } from "@/utils/nativeGptImage";
 import { linkDramaImageResult, readDramaImageTarget } from "@/utils/nativeGptImageDrama";
 import { assertSubscriptionImageExecutionSupported } from "@/utils/gptImageSubscription";
 
@@ -91,11 +91,24 @@ afterEach(async () => {
   }
 });
 
-describe("原生会员生图计划安全边界", () => {
-  test("未批准的计划不能执行", async () => {
+describe("GPT会员生图：个人本地模式与多租户安全边界", () => {
+  test("多租户模式下未批准的计划不能执行", async () => {
     const value = createPlan();
     await savePlan(value);
     expect(await database.claimNativeGptImagePlan(value.planId, value.bindingHash, Date.now(), 1)).toBe(false);
+  });
+
+  test("个人本地模式可免审批连续生成，同时保留单任务执行槽", async () => {
+    const first = createPlan();
+    const second = createPlan({ nodeId: "anotherSyntheticImageNode", assetId: randomUUID(), imageVersionId: randomUUID() });
+    await savePlan(first);
+    await savePlan(second);
+    expect(await database.claimNativeGptImagePlan(first.planId, first.bindingHash, Date.now(), 100, true)).toBe(true);
+    expect(await database.claimNativeGptImagePlan(second.planId, second.bindingHash, Date.now(), 100, true)).toBe(false);
+    expect(await database.transitionNativeGptImagePlan(first.planId, "SUCCEEDED", Date.now())).toBe(true);
+    expect(await database.claimNativeGptImagePlan(second.planId, second.bindingHash, Date.now(), 100, true)).toBe(true);
+    expect(await database.transitionNativeGptImagePlan(second.planId, "SUCCEEDED", Date.now())).toBe(true);
+    expect((await database.getNativeGptImageQuota()).successfulCount).toBe(2);
   });
 
   test("过期批准不能执行", async () => {
@@ -188,13 +201,12 @@ describe("原生会员生图计划安全边界", () => {
     expect((await database.getNativeGptImagePlan(value.planId))?.payload.planId).toBe(value.planId);
   });
 
-  test("UNKNOWN 计划不能再次执行", async () => {
+  test("个人模式下 UNKNOWN 计划也不能再次执行", async () => {
     const value = createPlan();
     await savePlan(value);
-    expect(await approvePlan(value)).toBe(true);
-    expect(await database.claimNativeGptImagePlan(value.planId, value.bindingHash, Date.now(), 1)).toBe(true);
+    expect(await database.claimNativeGptImagePlan(value.planId, value.bindingHash, Date.now(), 100, true)).toBe(true);
     expect(await database.transitionNativeGptImagePlan(value.planId, "UNKNOWN", Date.now())).toBe(true);
-    expect(await database.claimNativeGptImagePlan(value.planId, value.bindingHash, Date.now(), 1)).toBe(false);
+    expect(await database.claimNativeGptImagePlan(value.planId, value.bindingHash, Date.now(), 100, true)).toBe(false);
   });
 
   test("其他环境或目录中的项目不满足测试项目登记", () => {
@@ -312,6 +324,7 @@ describe("原生会员生图计划安全边界", () => {
     conf.set("settings", { ...settings, multiTenantEnabled: false });
     process.env.TOONFLOW_NATIVE_GPT_IMAGE_MODE = "personal";
     try {
+      expect(isNativeGptImagePersonalMode()).toBe(true);
       expect(() => assertSubscriptionImageExecutionSupported()).not.toThrow();
     } finally {
       conf.set("settings", settings);
@@ -326,6 +339,7 @@ describe("原生会员生图计划安全边界", () => {
     conf.set("settings", { ...settings, multiTenantEnabled: true });
     process.env.TOONFLOW_NATIVE_GPT_IMAGE_MODE = "personal";
     try {
+      expect(isNativeGptImagePersonalMode()).toBe(false);
       expect(() => assertSubscriptionImageExecutionSupported()).toThrow("未获官方图片生成接口支持");
     } finally {
       conf.set("settings", settings);
