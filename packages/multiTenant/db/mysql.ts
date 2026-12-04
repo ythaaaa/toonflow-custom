@@ -519,21 +519,25 @@ export function connectMysql(config: Extract<DataSource, { provider: "mysql" }>[
         });
       } catch (error) { if (error === rejected || (error as { code?: string }).code === "ER_DUP_ENTRY") return false; throw error; }
     },
-    async claimNativeGptImagePlan(planId, bindingHash, now, maxSuccessful) {
+    async claimNativeGptImagePlan(planId, bindingHash, now, maxSuccessful, allowUnapproved = false) {
       const rejected = Symbol("claimRejected");
       try {
         return await db.transaction(async tx => {
           const [slot] = await tx.update(mysqlNativeGptImageQuota).set({ activePlanId: planId })
-            .where(and(eq(mysqlNativeGptImageQuota.id, 1), isNull(mysqlNativeGptImageQuota.activePlanId), lt(mysqlNativeGptImageQuota.successfulCount, maxSuccessful)));
+            .where(maxSuccessful === null
+              ? and(eq(mysqlNativeGptImageQuota.id, 1), isNull(mysqlNativeGptImageQuota.activePlanId))
+              : and(eq(mysqlNativeGptImageQuota.id, 1), isNull(mysqlNativeGptImageQuota.activePlanId), lt(mysqlNativeGptImageQuota.successfulCount, maxSuccessful)));
           if (slot.affectedRows !== 1) throw rejected;
           const [plan] = await tx.select().from(mysqlNativeGptImagePlan).where(eq(mysqlNativeGptImagePlan.planId, planId)).limit(1).for("update");
-          if (!plan || plan.status !== "APPROVED" || plan.payload.bindingHash !== bindingHash || plan.payload.expiresAt <= now) throw rejected;
-          const [approval] = await tx.update(mysqlNativeGptImageApproval).set({ consumedAt: now })
-            .where(and(eq(mysqlNativeGptImageApproval.planId, planId), eq(mysqlNativeGptImageApproval.bindingHash, bindingHash),
-              gt(mysqlNativeGptImageApproval.expiresAt, now), isNull(mysqlNativeGptImageApproval.consumedAt), isNull(mysqlNativeGptImageApproval.revokedAt)));
-          if (approval.affectedRows !== 1) throw rejected;
+          if (!plan || plan.payload.bindingHash !== bindingHash || plan.payload.expiresAt <= now) throw rejected;
+          if (plan.status === "APPROVED") {
+            const [approval] = await tx.update(mysqlNativeGptImageApproval).set({ consumedAt: now })
+              .where(and(eq(mysqlNativeGptImageApproval.planId, planId), eq(mysqlNativeGptImageApproval.bindingHash, bindingHash),
+                gt(mysqlNativeGptImageApproval.expiresAt, now), isNull(mysqlNativeGptImageApproval.consumedAt), isNull(mysqlNativeGptImageApproval.revokedAt)));
+            if (approval.affectedRows !== 1) throw rejected;
+          } else if (!allowUnapproved || plan.status !== "PREPARED") throw rejected;
           const [changed] = await tx.update(mysqlNativeGptImagePlan).set({ status: "EXECUTING", updatedAt: now })
-            .where(and(eq(mysqlNativeGptImagePlan.planId, planId), eq(mysqlNativeGptImagePlan.status, "APPROVED")));
+            .where(and(eq(mysqlNativeGptImagePlan.planId, planId), eq(mysqlNativeGptImagePlan.status, plan.status)));
           if (changed.affectedRows !== 1) throw rejected;
           return true;
         });

@@ -4,6 +4,8 @@ services:
   toonflow:
     build: .
     init: true
+    environment:
+      TOONFLOW_NATIVE_GPT_IMAGE_MODE: personal
     restart: unless-stopped
     ports:
       - "127.0.0.1:3000:3000"

@@ -91,15 +91,16 @@ function canvasOperationArgs(name: string, args: Record<string, unknown>) {
 
 function nativeGptImagePreview(plan: NativeGptImagePlanPayload, status: string, deduplicated?: boolean) {
   const mock = isNativeGptImageMock(plan);
+  const personal = nativeGptImage.isNativeGptImagePersonalMode();
   return {
     planId: plan.planId, nodeId: plan.nodeId, projectId: plan.projectId, episodeId: plan.episodeId, assetId: plan.assetId,
     prompt: plan.prompt, providerId: plan.providerId, provider: plan.providerLabel, modelId: plan.modelId, model: plan.modelLabel,
     ratio: plan.ratio, size: plan.size, quality: plan.quality, count: plan.count, status, ...(deduplicated ? { deduplicated: true } : {}),
     shotId: plan.shotId, videoSegmentIds: plan.videoSegmentIds ?? [], referenceInputs: plan.referenceInputs ?? [],
     expiresAt: plan.expiresAt,
-    executionAllowed: mock,
+    executionAllowed: mock || personal,
     executionBlocker: mock ? "只写入固定本地 PNG Mock，不调用图片供应商。"
-      : "当前 SIWC 会员授权未获官方图片生成接口支持，真实执行已禁用；计划创建不会提交生图任务。",
+      : personal ? "使用当前 Toonflow 本地数据目录中的 GPT 会员 Provider 授权。" : "请在个人本地模式中运行原生图片生成。",
   };
 }
 
@@ -738,7 +739,7 @@ export async function getMcpTools(): Promise<McpTool[]> {
     z.strictObject({ action: z.literal("execute"), planId: z.uuid() }),
     z.strictObject({ action: z.literal("status"), planId: z.uuid() }),
   ]);
-  const nativeGptImageDescription = "受限图片任务。prepare 冻结测试计划、提示词和参考版本；execute 需要 Toonflow 创作者批准。testShotId 仅在隔离 test 模式为原生图片节点准备固定本地 PNG Mock，不调用任何图片供应商；其他真实 GPT 图片执行仍受能力门禁限制。status 可恢复同一任务并幂等登记 DramaAsset、DramaShot 和 VideoSegment。";
+  const nativeGptImageDescription = "原生图片任务。个人本地模式下，prepare 绑定原生图片节点、DramaAsset 和参考版本，execute 通过已有 GPT 会员 Provider 自动提交；不需 Creator 账号或逐张审批。执行槽、计划状态、重复保护和未知任务恢复保留，status 幂等回写图片与资产版本。testShotId 仅在隔离 test 模式写入固定 PNG Mock。";
   tools.push(wrapTool("nativeGptImage", nativeGptImageDescription, z.toJSONSchema(nativeGptImageSchema), async (input, target, signal) => {
     const args = nativeGptImageSchema.parse(input);
     if (!target.connectionId || !target.directory || !target.canvasId) throw new Error("nativeGptImage 必须明确指定 connectionId、directory 与 canvasId");
@@ -746,6 +747,8 @@ export async function getMcpTools(): Promise<McpTool[]> {
     if (!connection || !directory || connection.id !== target.connectionId || directory !== target.directory || connection.state.canvasId !== target.canvasId) {
       throw new Error("页面、工作区或画布已变化，请重新读取状态并准备任务");
     }
+    const personalMode = nativeGptImage.isNativeGptImagePersonalMode();
+    if (personalMode && localMcpRequest.getStore() !== true) throw new Error("个人模式原生图片执行仅允许本机 Codex MCP 调用");
     const callNodeTool = (nodeId: string, name: string) => callControl(connection.id, "nodeTools", { nodeId, name, args: {} }, signal, directory);
     const readNode = async (nodeId: string) => {
       const result = await callControl(connection.id, "getCanvasNodes", canvasOperationArgs("getCanvasNodes", {
@@ -786,6 +789,14 @@ export async function getMcpTools(): Promise<McpTool[]> {
       ]);
       return { node, status, configResult, edges };
     };
+    const ensureProjectRegistration = async (projectId: string, projectName: string) => {
+      if (await nativeGptImage.getNativeGptImageProjectRegistration(projectId, directory)) return;
+      if (personalMode) {
+        await nativeGptImage.registerNativeGptImageProjectLocally(projectId, directory);
+        return;
+      }
+      await callControl(connection.id, "nativeGptImageRegisterProject", { projectId, projectName }, signal, directory);
+    };
     const finishPlan = async (plan: NativeGptImagePlanPayload, outputPath: string) => withDramaWriteLock(plan.directory, async () => {
       if (!/\.(png|jpe?g|webp)$/i.test(outputPath) || isAbsolute(outputPath) || outputPath.split(/[\\/]/).some(part => part === "..")) {
         throw new Error("生成输出不是工作区内的图片路径，未登记 DramaAsset");
@@ -822,11 +833,13 @@ export async function getMcpTools(): Promise<McpTool[]> {
     });
 
     if (args.action === "prepare") {
-      nativeGptImage.assertNativeGptImageTestMode();
+      nativeGptImage.assertNativeGptImageEnabled();
+      if (args.testShotId && !nativeGptImage.isNativeGptImageTestMode()) throw new Error("testShotId 仅适用于隔离 test Mock");
       const node = await readNode(args.nodeId);
       if (node.type === "dramaNode") {
         if (args.testShotId) throw new Error("testShotId 仅适用于原生图片生成节点");
         const projectData = await loadDramaProject(directory, args.projectId);
+        await ensureProjectRegistration(args.projectId, projectData.project.name);
         const targetShot = readDramaImageTarget(projectData.project, args.episodeId, args.nodeId, node);
         const review = await getDramaReviewStatus(projectData.files, projectData.project, args.episodeId);
         if (review.gates.some(item => item.status !== "已通过")) throw new Error("当前剧集 G1–G4 尚未全部通过创作者审核，不能准备生图计划");
@@ -899,6 +912,7 @@ export async function getMcpTools(): Promise<McpTool[]> {
       const projectData = await loadDramaProject(directory, args.projectId);
       const project = projectData.project;
       if (!project.episodes.some(item => item.id === args.episodeId)) throw new Error("G2 目标剧集不属于此项目");
+      await ensureProjectRegistration(args.projectId, project.name);
       const testShot = args.testShotId ? readDramaImageShotReferences(project, args.episodeId, args.testShotId) : undefined;
       if (!testShot && !(await getSubscriptionStatus()).authenticated) throw new Error("GPT 会员生图授权当前不可用");
       const status = await readStatus(args.nodeId);
@@ -906,9 +920,6 @@ export async function getMcpTools(): Promise<McpTool[]> {
       const outputs = recordValue(status.outputs);
       const expectedCanvasId = `dramaCanvas${args.projectId.replaceAll("-", "")}${args.episodeId.replaceAll("-", "")}.json`;
       if (target.canvasId !== expectedCanvasId) throw new Error("测试节点必须位于其所属项目和剧集的原生 Drama 画布");
-      if (!await nativeGptImage.getNativeGptImageProjectRegistration(args.projectId, directory)) {
-        await callControl(connection.id, "nativeGptImageRegisterProject", { projectId: args.projectId, projectName: project.name }, signal, directory);
-      }
       const promptHash = createHash("sha256").update(prompt).digest("hex");
       const references = testShot ? await freezeDramaReferences(testShot.references) : [];
       const planInput = {
@@ -1038,9 +1049,9 @@ export async function getMcpTools(): Promise<McpTool[]> {
         return { planId: plan.planId, status: planRecord.status, outputPath: planRecord.outputPath ?? null, retryAllowed: false };
       }
       if (args.action === "execute") {
-        if (planRecord.status === "PREPARED") await callControl(connection.id, "nativeGptImageApproval", { planId: plan.planId }, signal, directory);
+        if (planRecord.status === "PREPARED" && !personalMode) await callControl(connection.id, "nativeGptImageApproval", { planId: plan.planId }, signal, directory);
         const approved = await nativeGptImage.getNativeGptImagePlan(plan.planId);
-        if (approved.status !== "APPROVED") throw new Error("生图计划未经创作者批准或已经消费");
+        if (!(personalMode ? ["PREPARED", "APPROVED"].includes(approved.status) : approved.status === "APPROVED")) throw new Error("生图计划未就绪或已经消费");
         const currentNode = await readNode(plan.nodeId);
         const currentProject = await loadDramaProject(directory, plan.projectId);
         const registeredProject = await nativeGptImage.assertNativeGptImageProject(plan.projectId, directory);
@@ -1119,13 +1130,16 @@ export async function getMcpTools(): Promise<McpTool[]> {
     let outputs = recordValue(current.status.outputs);
     if (args.action === "execute") {
       if (planRecord.status === "PREPARED") {
-        await callControl(connection.id, "nativeGptImageApproval", { planId: plan.planId }, signal, directory);
-        current = await readPlanTask(plan);
-        task = recordValue(current.status.task);
-        outputs = recordValue(current.status.outputs);
+        if (!personalMode) {
+          await callControl(connection.id, "nativeGptImageApproval", { planId: plan.planId }, signal, directory);
+          current = await readPlanTask(plan);
+          task = recordValue(current.status.task);
+          outputs = recordValue(current.status.outputs);
+        }
       }
       const refreshed = await nativeGptImage.getNativeGptImagePlan(plan.planId);
-      if (refreshed.status !== "APPROVED" || current.status.status !== "idle" || task.taskId || Object.keys(outputs).length) {
+      const ready = personalMode ? ["PREPARED", "APPROVED"].includes(refreshed.status) : refreshed.status === "APPROVED";
+      if (!ready || current.status.status !== "idle" || task.taskId || Object.keys(outputs).length) {
         throw new Error("计划已执行、状态未知或节点已有任务/输出；只允许查询状态，不允许重试");
       }
       const registeredProject = await nativeGptImage.assertNativeGptImageProject(plan.projectId, directory);

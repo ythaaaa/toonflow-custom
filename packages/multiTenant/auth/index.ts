@@ -308,10 +308,10 @@ export function createMultiTenant(dataDirectory: string) {
       if (!db) fail("原生图片数据库尚未初始化", 503);
       return db.approveNativeGptImagePlan(planId, bindingHash, approvedBy, now, expiresAt);
     },
-    async claimNativeGptImagePlan(planId: string, bindingHash: string, now: number, maxSuccessful: number) {
+    async claimNativeGptImagePlan(planId: string, bindingHash: string, now: number, maxSuccessful: number | null, allowUnapproved = false) {
       const db = await getDatabase(true);
       if (!db) fail("原生图片数据库尚未初始化", 503);
-      return db.claimNativeGptImagePlan(planId, bindingHash, now, maxSuccessful);
+      return db.claimNativeGptImagePlan(planId, bindingHash, now, maxSuccessful, allowUnapproved);
     },
     async transitionNativeGptImagePlan(planId: string, status: NativeGptImagePlanStatus, now: number, details?: { upstreamTaskId?: string; outputPath?: string }) {
       const db = await getDatabase(true);

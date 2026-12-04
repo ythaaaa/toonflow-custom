@@ -4,11 +4,15 @@ import type { Request } from "express";
 import { realpath, stat } from "@toonflow/file";
 import type { NativeGptImagePlanPayload, NativeGptImagePlanRecord } from "@toonflow/multi-tenant-auth";
 import * as multiTenant from "@/utils/multiTenant";
+import { isEnabled } from "@/utils/multiTenant/mode";
+import { isLocalWorkspaceRequest } from "@/utils/workspace";
 
 const planLifetime = 15 * 60 * 1000;
 const approvalLifetime = 5 * 60 * 1000;
+const localPersonalOwnerId = "local-personal";
 
 function nativeGptImageSuccessfulLimit() {
+  if (isNativeGptImagePersonalMode()) return null;
   const limit = Number(process.env.TOONFLOW_NATIVE_GPT_IMAGE_MAX_SUCCESSFUL ?? "1");
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) fail("原生图片成功总量策略配置无效", 503);
   return limit;
@@ -26,8 +30,16 @@ export function isNativeGptImageTestMode() {
   return process.env.TOONFLOW_NATIVE_GPT_IMAGE_MODE === "test";
 }
 
+export function isNativeGptImagePersonalMode() {
+  return process.env.TOONFLOW_NATIVE_GPT_IMAGE_MODE === "personal" && !isEnabled();
+}
+
 export function isNativeGptImageProjectRegistered(project: { environmentId: string; directoryHash: string } | undefined, environmentId: string, directoryHash: string) {
   return !!project && project.environmentId === environmentId && project.directoryHash === directoryHash;
+}
+
+export function assertNativeGptImageEnabled() {
+  if (!isNativeGptImageTestMode() && !isNativeGptImagePersonalMode()) fail("原生图片执行未在当前部署中启用", 403);
 }
 
 export function assertNativeGptImageTestMode() {
@@ -86,8 +98,18 @@ export async function registerNativeGptImageProject(req: Request, projectId: str
   return { projectId, environmentId, registered: true };
 }
 
+export async function registerNativeGptImageProjectLocally(projectId: string, directory: string) {
+  if (!isNativeGptImagePersonalMode()) fail("本地个人项目登记未在当前部署中启用", 403);
+  const { directoryHash } = await directoryIdentity(directory);
+  const environmentId = await multiTenant.initializeNativeGptImage();
+  if (!await multiTenant.registerNativeGptImageProject({
+    projectId, environmentId, directoryHash, ownerUserId: localPersonalOwnerId, createdAt: Date.now(),
+  })) fail("项目已经绑定到其他本地目录，未覆盖既有登记", 409);
+  return { projectId, environmentId, registered: true };
+}
+
 export async function getNativeGptImageProjectRegistration(projectId: string, directory: string) {
-  assertNativeGptImageTestMode();
+  assertNativeGptImageEnabled();
   const { directoryHash } = await directoryIdentity(directory);
   const environmentId = await multiTenant.initializeNativeGptImage();
   const project = await multiTenant.getNativeGptImageProject(projectId);
@@ -97,9 +119,10 @@ export async function getNativeGptImageProjectRegistration(projectId: string, di
 }
 
 export async function assertNativeGptImageProject(projectId: string, directory: string) {
-  assertNativeGptImageTestMode();
+  assertNativeGptImageEnabled();
   const project = await getNativeGptImageProjectRegistration(projectId, directory);
   if (!project) fail("项目未登记在当前隔离测试环境", 403);
+  if (isNativeGptImagePersonalMode() && project.ownerUserId !== localPersonalOwnerId) fail("项目不属于当前本地个人图片环境", 403);
   return { environmentId: project.environmentId, canonical: (await directoryIdentity(directory)).canonical, project };
 }
 
@@ -142,7 +165,7 @@ export async function createNativeGptImagePlan(payload: Omit<NativeGptImagePlanP
     directory: identity.canonical,
     directoryHash: identity.project.directoryHash,
     createdAt: now,
-    expiresAt: now + planLifetime,
+    expiresAt: isNativeGptImagePersonalMode() ? Number.MAX_SAFE_INTEGER : now + planLifetime,
     bindingHash: "",
   };
   plan.bindingHash = nativeGptImageBindingHash(plan);
@@ -155,7 +178,7 @@ export async function createNativeGptImagePlan(payload: Omit<NativeGptImagePlanP
 }
 
 export async function getNativeGptImagePlan(planId: string) {
-  assertNativeGptImageTestMode();
+  assertNativeGptImageEnabled();
   const environmentId = await multiTenant.initializeNativeGptImage();
   const record = await multiTenant.getNativeGptImagePlan(planId);
   if (!record || record.payload.environmentId !== environmentId) fail("生图计划不存在于当前隔离测试环境", 404);
@@ -163,8 +186,10 @@ export async function getNativeGptImagePlan(planId: string) {
 }
 
 export async function getNativeGptImageNodeStatus(req: Request, projectId: string, nodeId: string, directory: string) {
-  assertNativeGptImageTestMode();
-  const creator = await multiTenant.authorizeCreator(req);
+  assertNativeGptImageEnabled();
+  const creator = isNativeGptImagePersonalMode()
+    ? isLocalWorkspaceRequest(req) ? { id: localPersonalOwnerId, role: "admin" as const } : fail("本地个人图片状态仅允许 Toonflow 本机页面读取", 403)
+    : await multiTenant.authorizeCreator(req);
   const registration = await getNativeGptImageProjectRegistration(projectId, directory);
   if (!registration) return { status: "UNREGISTERED", planId: null, approvalStatus: "未准备" };
   if (registration.ownerUserId !== creator.id && creator.role !== "admin") fail("当前创作者无权查看此隔离项目的计划", 403);
@@ -216,9 +241,13 @@ export async function approveNativeGptImagePlan(req: Request, planId: string) {
 
 export async function claimNativeGptImagePlan(planId: string) {
   const record = await getNativeGptImagePlan(planId);
-  if (record.status !== "APPROVED" || record.payload.expiresAt <= Date.now()) fail("计划没有有效的创作者批准，或已经过期", 403);
-  if (!await multiTenant.claimNativeGptImagePlan(planId, record.payload.bindingHash, Date.now(), nativeGptImageSuccessfulLimit())) {
-    fail("一次性批准已消费、审批已过期，或独立测试总量/并发上限已达到", 409);
+  const automatic = isNativeGptImagePersonalMode();
+  if ((!automatic && record.status !== "APPROVED")
+    || (automatic && !["PREPARED", "APPROVED"].includes(record.status)) || record.payload.expiresAt <= Date.now()) {
+    fail("计划未就绪、已过期或已被执行", 409);
+  }
+  if (!await multiTenant.claimNativeGptImagePlan(planId, record.payload.bindingHash, Date.now(), nativeGptImageSuccessfulLimit(), automatic)) {
+    fail("计划已被其他执行消费，或本机原生图片执行槽仍在运行", 409);
   }
   return record;
 }
@@ -229,6 +258,6 @@ export async function transitionNativeGptImagePlan(planId: string, status: Nativ
 }
 
 export async function getNativeGptImageQuota() {
-  assertNativeGptImageTestMode();
+  assertNativeGptImageEnabled();
   return multiTenant.getNativeGptImageQuota();
 }

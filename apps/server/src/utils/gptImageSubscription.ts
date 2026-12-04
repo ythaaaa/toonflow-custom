@@ -297,13 +297,23 @@ export async function generateSubscriptionImage(request: Input, signal?: AbortSi
     throw new Error(safeMessage(error, auth));
   }
 }
-export function getSubscriptionStatus() {
-  return readAuth().then(auth => ({ authenticated: Boolean(auth), email: auth?.email ?? "", expiresAt: auth?.expiresAt ?? null, model: defaultModel,
-    aspectRatios: ["1:1", "16:9", "9:16"], quality: "auto" as const,
-    imageGenerationSupported: false, imageGenerationBlocker: "当前 SIWC 会员授权未获官方图片生成接口支持，已禁止提交图片请求" }));
+function isLocalPersonalImageMode() {
+  return process.env.TOONFLOW_NATIVE_GPT_IMAGE_MODE === "personal" && conf.get("settings", {}).multiTenantEnabled !== true;
 }
+
+export function getSubscriptionStatus() {
+  return readAuth().then(auth => {
+    const enabled = isLocalPersonalImageMode() && Boolean(auth);
+    return { authenticated: Boolean(auth), email: auth?.email ?? "", expiresAt: auth?.expiresAt ?? null, model: defaultModel,
+      aspectRatios: ["1:1", "16:9", "9:16"], quality: "auto" as const,
+      imageGenerationSupported: enabled, imageGenerationBlocker: enabled ? "" : "GPT 会员图片执行仅在明确开启的个人本地模式中可用" };
+  });
+}
+
 export function assertSubscriptionImageExecutionSupported(): void {
-  throw Object.assign(new Error("当前 SIWC 会员授权未获官方图片生成接口支持，已禁止提交图片请求"), { status: 503 });
+  if (!isLocalPersonalImageMode()) {
+    throw Object.assign(new Error("当前 SIWC 会员授权未获官方图片生成接口支持，已禁止提交图片请求"), { status: 503 });
+  }
 }
 export async function startSubscriptionLogin() {
   const verifier = randomBytes(32).toString("base64url");

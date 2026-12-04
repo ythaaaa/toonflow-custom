@@ -430,23 +430,28 @@ export function connectSqlite(file: string): AdminDatabase {
         }).immediate();
       } catch (error) { if (error === rejected) return false; throw error; }
     },
-    async claimNativeGptImagePlan(planId, bindingHash, now, maxSuccessful) {
+    async claimNativeGptImagePlan(planId, bindingHash, now, maxSuccessful, allowUnapproved = false) {
       const rejected = Symbol("claimRejected");
       try {
         return client.transaction(() => {
+          const quotaWhere = maxSuccessful === null
+            ? and(eq(sqliteNativeGptImageQuota.id, 1), isNull(sqliteNativeGptImageQuota.activePlanId))
+            : and(eq(sqliteNativeGptImageQuota.id, 1), isNull(sqliteNativeGptImageQuota.activePlanId), lt(sqliteNativeGptImageQuota.successfulCount, maxSuccessful));
           const quota = db.update(sqliteNativeGptImageQuota).set({ activePlanId: planId })
-            .where(and(eq(sqliteNativeGptImageQuota.id, 1), isNull(sqliteNativeGptImageQuota.activePlanId), lt(sqliteNativeGptImageQuota.successfulCount, maxSuccessful)))
+            .where(quotaWhere)
             .returning({ id: sqliteNativeGptImageQuota.id }).get();
           if (!quota) throw rejected;
           const plan = db.select().from(sqliteNativeGptImagePlan).where(eq(sqliteNativeGptImagePlan.planId, planId)).get();
-          if (!plan || plan.status !== "APPROVED" || plan.payload.bindingHash !== bindingHash || plan.payload.expiresAt <= now) throw rejected;
-          const approval = db.update(sqliteNativeGptImageApproval).set({ consumedAt: now })
-            .where(and(eq(sqliteNativeGptImageApproval.planId, planId), eq(sqliteNativeGptImageApproval.bindingHash, bindingHash),
-              gt(sqliteNativeGptImageApproval.expiresAt, now), isNull(sqliteNativeGptImageApproval.consumedAt), isNull(sqliteNativeGptImageApproval.revokedAt)))
-            .returning({ approvalId: sqliteNativeGptImageApproval.approvalId }).get();
-          if (!approval) throw rejected;
+          if (!plan || plan.payload.bindingHash !== bindingHash || plan.payload.expiresAt <= now) throw rejected;
+          if (plan.status === "APPROVED") {
+            const approval = db.update(sqliteNativeGptImageApproval).set({ consumedAt: now })
+              .where(and(eq(sqliteNativeGptImageApproval.planId, planId), eq(sqliteNativeGptImageApproval.bindingHash, bindingHash),
+                gt(sqliteNativeGptImageApproval.expiresAt, now), isNull(sqliteNativeGptImageApproval.consumedAt), isNull(sqliteNativeGptImageApproval.revokedAt)))
+              .returning({ approvalId: sqliteNativeGptImageApproval.approvalId }).get();
+            if (!approval) throw rejected;
+          } else if (!allowUnapproved || plan.status !== "PREPARED") throw rejected;
           const changed = db.update(sqliteNativeGptImagePlan).set({ status: "EXECUTING", updatedAt: now })
-            .where(and(eq(sqliteNativeGptImagePlan.planId, planId), eq(sqliteNativeGptImagePlan.status, "APPROVED")))
+            .where(and(eq(sqliteNativeGptImagePlan.planId, planId), eq(sqliteNativeGptImagePlan.status, plan.status)))
             .returning({ planId: sqliteNativeGptImagePlan.planId }).get();
           if (!changed) throw rejected;
           return true;

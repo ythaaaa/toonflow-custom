@@ -291,7 +291,7 @@ export type AdminDatabase = {
   getNativeGptImagePlan(planId: string): Promise<NativeGptImagePlanRecord | undefined>;
   getNativeGptImagePlanForNode(projectId: string, nodeId: string): Promise<NativeGptImagePlanRecord | undefined>;
   approveNativeGptImagePlan(planId: string, bindingHash: string, approvedBy: string, now: number, expiresAt: number): Promise<boolean>;
-  claimNativeGptImagePlan(planId: string, bindingHash: string, now: number, maxSuccessful: number): Promise<boolean>;
+  claimNativeGptImagePlan(planId: string, bindingHash: string, now: number, maxSuccessful: number | null, allowUnapproved?: boolean): Promise<boolean>;
   transitionNativeGptImagePlan(planId: string, status: NativeGptImagePlanStatus, now: number, details?: { upstreamTaskId?: string; outputPath?: string }): Promise<boolean>;
   getNativeGptImageQuota(): Promise<NativeGptImageQuotaRecord>;
   close(): Promise<void>;

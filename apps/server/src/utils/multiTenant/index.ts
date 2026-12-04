@@ -174,8 +174,8 @@ export async function approveNativeGptImagePlan(planId: string, bindingHash: str
   return accessControl(() => control.approveNativeGptImagePlan(planId, bindingHash, approvedBy, now, expiresAt));
 }
 
-export async function claimNativeGptImagePlan(planId: string, bindingHash: string, now: number, maxSuccessful: number) {
-  return accessControl(() => control.claimNativeGptImagePlan(planId, bindingHash, now, maxSuccessful));
+export async function claimNativeGptImagePlan(planId: string, bindingHash: string, now: number, maxSuccessful: number | null, allowUnapproved = false) {
+  return accessControl(() => control.claimNativeGptImagePlan(planId, bindingHash, now, maxSuccessful, allowUnapproved));
 }
 
 export async function transitionNativeGptImagePlan(planId: string, status: NativeGptImagePlanStatus, now: number, details?: { upstreamTaskId?: string; outputPath?: string }) {
