@@ -1311,7 +1311,39 @@ export async function getMcpTools(): Promise<McpTool[]> {
         textLimit: 4000,
       }) as Record<string, unknown>, signal, directory);
       const nodes = controlDetails(result).nodes;
-      return Array.isArray(nodes) ? recordValue(nodes[0]) : {};
+      const node = Array.isArray(nodes) ? recordValue(nodes[0]) : {};
+      const truncation = (Array.isArray(node.truncated) ? node.truncated : []).map(recordValue)
+        .find(item => Array.isArray(item.path) && item.path.join(".") === "data.prompt");
+      if (!truncation) return node;
+
+      const total = Number(truncation.total);
+      const data = recordValue(node.data);
+      let prompt = typeof data.prompt === "string" ? data.prompt : "";
+      let offset = Number(truncation.nextOffset);
+      if (!Number.isSafeInteger(total) || total > 20000 || !Number.isSafeInteger(offset) || offset <= 0 || offset >= total) {
+        throw new Error(`视频节点提示词分页信息无效：${nodeId}`);
+      }
+      while (offset < total) {
+        const pageResult = await callControl(connection.id, "getCanvasNodes", canvasOperationArgs("getCanvasNodes", {
+          canvasId: target.canvasId, nodeIds: [nodeId], fields: ["data"], path: ["data", "prompt"], textOffset: offset, textLimit: 4000,
+        }) as Record<string, unknown>, signal, directory);
+        const pageNodes = controlDetails(pageResult).nodes;
+        const page = Array.isArray(pageNodes) ? recordValue(pageNodes[0]) : {};
+        if (page.id !== nodeId || typeof page.value !== "string" || !page.value.length) {
+          throw new Error(`视频节点提示词分页读取失败：${nodeId}`);
+        }
+        prompt += page.value;
+        const nextPage = (Array.isArray(page.truncated) ? page.truncated : []).map(recordValue)
+          .find(item => Array.isArray(item.path) && item.path.join(".") === "data.prompt");
+        if (!nextPage?.nextOffset) break;
+        const nextOffset = Number(nextPage.nextOffset);
+        if (!Number.isSafeInteger(nextOffset) || nextOffset <= offset || nextOffset > total) {
+          throw new Error(`视频节点提示词分页游标无效：${nodeId}`);
+        }
+        offset = nextOffset;
+      }
+      if (prompt.length !== total) throw new Error(`视频节点提示词分页内容不完整：${nodeId}`);
+      return { ...node, data: { ...data, prompt } };
     };
     const readSnapshot = async (nodeId: string) => {
       const node = await readNode(nodeId);
