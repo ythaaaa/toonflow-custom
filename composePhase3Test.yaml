@@ -9,6 +9,7 @@ services:
     restart: "no"
     environment:
       TOONFLOW_NATIVE_GPT_IMAGE_MODE: personal
+      TOONFLOW_NATIVE_GPT_IMAGE_MAX_SUCCESSFUL: "100"
       TOONFLOW_GPT_IMAGE_CALLBACK_PORT: "1456"
     ports:
       - "127.0.0.1:3001:3000"

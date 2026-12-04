@@ -160,6 +160,48 @@ export function useMcpControl() {
             const { data: approvalResponse } = await axios.post("/api/nativeGptImage/approval", { planId }, { headers, signal: callSignal });
             result = approvalResponse.data;
           }
+          else if (request.name === "nativeH3VideoBatchConfirmation") {
+            const { projectId, episodeId, canvasId, items } = request.args;
+            const currentCanvasId = workspaceControl.value?.getState().canvasId;
+            if (typeof projectId !== "string" || typeof episodeId !== "string" || typeof canvasId !== "string"
+              || canvasId !== currentCanvasId || request.directory !== workspaceStore.project?.directory
+              || !Array.isArray(items) || !items.length || items.length > 10) throw new Error("H3 批次或当前工作区、画布已变化");
+            const details = items.map(value => {
+              if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("H3 批次预览格式无效");
+              const item = value as Record<string, unknown>;
+              if (!["nodeId", "videoSegmentId", "name", "provider", "providerId", "model", "modelId", "workflowId", "prompt", "resolution", "ratio"].every(key => typeof item[key] === "string")
+                || typeof item.duration !== "number" || !Number.isFinite(item.duration)
+                || typeof item.referenceCount !== "number" || !Number.isInteger(item.referenceCount) || item.referenceCount < 0) {
+                throw new Error("H3 批次预览字段无效");
+              }
+              if (!Array.isArray(item.referenceOrder) || item.referenceOrder.some(reference => !reference || typeof reference !== "object"
+                || typeof (reference as Record<string, unknown>).order !== "number"
+                || typeof (reference as Record<string, unknown>).dataType !== "string"
+                || typeof (reference as Record<string, unknown>).label !== "string")) throw new Error("H3 参考素材顺序无效");
+              return item;
+            });
+            const detail = h("div", { class: "nativeH3VideoConfirmation" }, [
+              h("p", `项目 / 剧集：${projectId} / ${episodeId}`),
+              h("p", `本批次包含 ${details.length} 个视频任务。继续后会调用已配置的 AutoDL MiniMax H3 Provider；各任务可能产生费用或消耗额度，具体按供应商计价。`),
+              ...details.flatMap((item, index) => [
+                h("hr", { key: `separator-${index}` }),
+                h("p", `片段 ${index + 1}：${item.name}（${item.videoSegmentId}）`),
+                h("p", `节点：${item.nodeId}`),
+                h("p", `Provider / 模型：${item.provider}（${item.providerId}） / ${item.model}（${item.modelId}）`),
+                h("p", `工作流：${item.workflowId}`),
+                h("p", `时长：${item.duration} 秒；分辨率 / 像素量：${item.resolution}${typeof item.megapixels === "number" ? ` (${item.megapixels} MP)` : ""}；画幅：${item.ratio}；放大：${typeof item.upscale === "number" ? `${item.upscale}×` : "未配置"}；参考素材：${item.referenceCount} 项`),
+                ...(item.referenceOrder as { order: number; dataType: string; label: string }[]).map(reference =>
+                  h("p", `参考 ${reference.order}：${reference.dataType} · ${reference.label}`)),
+                h("pre", { style: { maxHeight: "25vh", overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere" } }, item.prompt as string),
+              ]),
+            ]);
+            await ElMessageBox.confirm(detail, "确认提交 AutoDL MiniMax H3 视频批次", {
+              type: "warning", confirmButtonText: `确认提交 ${details.length} 个视频任务`, cancelButtonText: "拒绝提交",
+              closeOnClickModal: false, closeOnPressEscape: true, distinguishCancelAndClose: true,
+            });
+            callSignal.throwIfAborted();
+            result = { confirmed: true, count: details.length };
+          }
           else if (request.name === "confirmPluginInstall") {
             const { name, type, version, source, overwrite } = request.args;
             if (typeof name !== "string" || !name.trim() || typeof type !== "string" || typeof source !== "string"

@@ -261,6 +261,17 @@ function getGenerationPrompt(prompt: string, references = refList.value, preserv
     .filter(Boolean)
     .join("\n\n");
 }
+function getGenerationOther(choice?: NodeMediaModel) {
+  const other = { ...data.value.other };
+  if (isU17Model(choice)) {
+    for (const field of ["megapixels", "upscale"] as const) {
+      if (!Object.hasOwn(other, field)) other[field] = getU17Default(choice, field, field === "megapixels" ? 0.9 : 1);
+    }
+    const ratioRule = choice.rules?.find(item => item.field === "aspectRatio");
+    if (!Object.hasOwn(other, "aspectRatio") && typeof ratioRule?.value === "string") other.aspectRatio = ratioRule.value;
+  }
+  return Object.keys(other).length ? other : undefined;
+}
 const generationPrompt = computed(() => getGenerationPrompt(data.value.prompt, refList.value, selectedModel.value?.preservePromptWhitespace));
 const generationInput = computed(() => getGenerationInput(data.value.prompt));
 
@@ -296,17 +307,7 @@ function getGenerationInput(prompt: string): Omit<NodeVideoRequest, "directory">
     resolution: isU17Model(choice) ? undefined : data.value.resolution || undefined,
     ratio: data.value.ratio,
     generateAudio: choice.audio === "optional" ? data.value.generateAudio : choice.audio,
-    other: (() => {
-      const other = { ...data.value.other };
-      if (isU17Model(choice)) {
-        for (const field of ["megapixels", "upscale"] as const) {
-          if (!Object.hasOwn(other, field)) other[field] = getU17Default(choice, field, field === "megapixels" ? 0.9 : 1);
-        }
-        const ratioRule = choice.rules?.find(item => item.field === "aspectRatio");
-        if (!Object.hasOwn(other, "aspectRatio") && typeof ratioRule?.value === "string") other.aspectRatio = ratioRule.value;
-      }
-      return Object.keys(other).length ? other : undefined;
-    })(),
+    other: getGenerationOther(choice),
     outputDirectory: `assets/${id}`,
     images: frameMode.value ? undefined : images,
     firstFrame,
@@ -535,6 +536,7 @@ async function resizeVideo(event: Event) {
 }
 
 function getConfig() {
+  const other = getGenerationOther(selectedModel.value);
   return {
     config: {
       providerId: selectedModel.value?.providerId ?? "",
@@ -544,8 +546,11 @@ function getConfig() {
       ratio: data.value.ratio,
       mode: selectedMode.value,
       generateAudio: data.value.generateAudio,
-      other: data.value.other,
+      other,
     },
+    references: refList.value.map((item, index) => ({
+      order: index + 1, dataType: item.dataType, label: findNode(item.source)?.data.label?.trim() || item.source,
+    })),
     models: models.value,
     ratios: ratioOptions,
     matchingModes: matchingModes.value,
@@ -601,10 +606,23 @@ nodeTools.register({
     if (args.mode !== undefined && !getMatchingModes(choice).some((item) => JSON.stringify(item) === JSON.stringify(args.mode))) throw new Error("所选模式不受当前模型支持或不适用于当前引用，请根据模型能力及已连接素材选择");
     if (args.generateAudio !== undefined && choice.audio !== "optional" && args.generateAudio !== (choice.audio === true)) throw new Error("当前模型不支持切换声音，请查看 getConfig 返回的 audio 能力");
     const other = getModelFormValues(choice, choice === selectedModel.value ? data.value.other : {}, args.other);
+    let ratio = args.ratio;
+    if (u17) {
+      const ratioRule = choice.rules?.find(item => item.field === "aspectRatio");
+      const option = args.other?.aspectRatio !== undefined
+        ? ratioRule?.options?.find(item => item.value === args.other?.aspectRatio)
+        : ratioRule?.options?.find(item => typeof item.value === "string" && item.value.startsWith(args.ratio ?? data.value.ratio));
+      const aspectRatio = typeof option?.value === "string" ? option.value : "";
+      const mappedRatio = ratioOptions.find(value => aspectRatio.startsWith(value));
+      if (!mappedRatio) throw new Error("U17 工作流缺少当前画幅对应的 aspectRatio 选项");
+      if (args.ratio !== undefined && args.ratio !== mappedRatio) throw new Error("U17 画幅比例与工作流 aspectRatio 不一致");
+      ratio = mappedRatio;
+      other.aspectRatio = aspectRatio;
+    }
     data.value.model = getNodeModelKey(choice);
     data.value.duration = duration;
     if (!u17) data.value.resolution = resolution ?? "";
-    if (args.ratio !== undefined) data.value.ratio = args.ratio;
+    if (ratio !== undefined) data.value.ratio = ratio;
     if (args.mode !== undefined) data.value.mode = JSON.stringify(args.mode);
     if (args.generateAudio !== undefined) data.value.generateAudio = args.generateAudio;
     data.value.other = other;

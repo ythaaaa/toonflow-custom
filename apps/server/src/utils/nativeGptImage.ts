@@ -12,8 +12,8 @@ const approvalLifetime = 5 * 60 * 1000;
 const localPersonalOwnerId = "local-personal";
 
 function nativeGptImageSuccessfulLimit() {
-  if (isNativeGptImagePersonalMode()) return null;
-  const limit = Number(process.env.TOONFLOW_NATIVE_GPT_IMAGE_MAX_SUCCESSFUL ?? "1");
+  const defaultLimit = isNativeGptImagePersonalMode() ? "100" : "1";
+  const limit = Number(process.env.TOONFLOW_NATIVE_GPT_IMAGE_MAX_SUCCESSFUL ?? defaultLimit);
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) fail("原生图片成功总量策略配置无效", 503);
   return limit;
 }
@@ -187,20 +187,22 @@ export async function getNativeGptImagePlan(planId: string) {
 
 export async function getNativeGptImageNodeStatus(req: Request, projectId: string, nodeId: string, directory: string) {
   assertNativeGptImageEnabled();
-  const creator = isNativeGptImagePersonalMode()
+  const personalMode = isNativeGptImagePersonalMode();
+  const creator = personalMode
     ? isLocalWorkspaceRequest(req) ? { id: localPersonalOwnerId, role: "admin" as const } : fail("本地个人图片状态仅允许 Toonflow 本机页面读取", 403)
     : await multiTenant.authorizeCreator(req);
   const registration = await getNativeGptImageProjectRegistration(projectId, directory);
-  if (!registration) return { status: "UNREGISTERED", planId: null, approvalStatus: "未准备" };
+  if (!registration) return { status: "UNREGISTERED", planId: null, approvalStatus: "未准备", personalMode };
   if (registration.ownerUserId !== creator.id && creator.role !== "admin") fail("当前创作者无权查看此隔离项目的计划", 403);
   const record = await multiTenant.getNativeGptImagePlanForNode(projectId, nodeId);
   if (!record) return { status: "NOT_PREPARED", planId: null, approvalStatus: "未准备" };
   if (record.payload.environmentId !== registration.environmentId || record.payload.directoryHash !== registration.directoryHash) {
     fail("计划属于其他测试环境或工作区", 403);
   }
-  return { status: record.status, planId: record.payload.planId,
-    approvalStatus: record.status === "APPROVED" ? "已批准，待消费" : record.status === "PREPARED" ? "待创作者批准"
-      : ["EXECUTING", "SUBMITTED", "SUCCEEDED", "FAILED", "UNKNOWN"].includes(record.status) ? "批准已消费" : "不可执行" };
+  return { status: record.status, planId: record.payload.planId, personalMode,
+    approvalStatus: record.status === "APPROVED" ? "已批准，待消费"
+      : record.status === "PREPARED" ? personalMode ? "个人本地模式可直接执行" : "待创作者批准"
+        : ["EXECUTING", "SUBMITTED", "SUCCEEDED", "FAILED", "UNKNOWN"].includes(record.status) ? "批准已消费" : "不可执行" };
 }
 
 export async function getNativeGptImageApprovalPreview(req: Request, planId: string) {

@@ -25,14 +25,14 @@ import { computed, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import { useVueFlow } from "@vue-flow/core";
 import { IconCube3dSphere } from "@tabler/icons-vue";
 import { ElLoading, ElMessage } from "element-plus";
-import { getNodeModelIdentity, getNodeModelKey, nodeSkeleton, useNode, useNodeFiles, useNodeModelSelection, z, type NodeHandle, type NodeData, type NodeAiModel } from "@toonflow/nodes-scaffold/runtime";
+import { getNodeModelIdentity, getNodeModelKey, nodeSkeleton, nodeTools, useNode, useNodeFiles, useNodeModelSelection, z, type NodeHandle, type NodeData, type NodeAiModel } from "@toonflow/nodes-scaffold/runtime";
 import { useNodeReferences } from "@toonflow/node-shared/useNodeReferences";
 import { groupNodeModels } from "@toonflow/node-shared/groupNodeModels";
 import promptInput from "@toonflow/node-shared/promptInput";
 import referenceItem from "@toonflow/node-shared/referenceItem";
 import sceneEditor from "./sceneEditor.vue";
 import { capturePreview, sceneSchema, createEmptyScene, createMannequinObject, createStage, disposeStage, getSceneLighting, type LightingSettings, type SceneDocument, type SceneSettings } from "./scene";
-import { createDirectorDraft } from "./agentTools";
+import { createDirectorDraft, editSchema, readSchema } from "./agentTools";
 import { directorPrompt } from "./agentPrompt";
 import { anchorSchema, prepareMotion, sampleMotion, type CameraAnchor } from "./motion";
 import { directorPlanSchema, prepareSceneAnimation, type DirectorPlan, type DirectorGeneration } from "./sceneAnimation";
@@ -140,6 +140,115 @@ async function loadModel() {
 }
 
 let modelReady = loadModel();
+function activePlanDraft() {
+  const plan = selectedPlan.value;
+  return plan ? directorPlanSchema.parse({ name: plan.name, duration: plan.duration, tracks: plan.tracks, cameraFrames: plan.cameraFrames }) : undefined;
+}
+
+nodeTools.register({
+  name: "readDocument",
+  description: "读取并校验此 3D 导演节点已保存的场景、摄影机方案、动画轨道和 schema；使用 path 定点读取所需字段。",
+  parameters: readSchema,
+  async execute(args, { signal }) {
+    signal?.throwIfAborted();
+    await modelReady;
+    if (modelError.value) throw new Error(`导演台模型无法读取：${modelError.value}`);
+    const draft = createDirectorDraft(scene.value, activePlanDraft(), modelDocument.value.plans);
+    const tool = draft.tools.find(item => item.name === "readDocument");
+    if (!tool) throw new Error("导演台读取函数未注册");
+    return tool.execute(args, signal);
+  },
+});
+
+nodeTools.register({
+  name: "editDocument",
+  description: "原子校验 scene / plan 修改，并将有效场景与完整摄影机方案写回本导演节点的工作区模型文件；不覆盖或清理其他节点文件。新方案须在同一操作中补齐必填字段。",
+  parameters: editSchema,
+  async execute(args, { signal }) {
+    signal?.throwIfAborted();
+    await modelReady;
+    if (modelError.value) throw new Error(`导演台模型无法修改：${modelError.value}`);
+    if (findNode(node.id) !== node) throw new Error("导演台节点已离开当前画布");
+    const currentPlan = selectedPlan.value;
+    const currentPlanValue = activePlanDraft();
+    const draft = createDirectorDraft(scene.value, currentPlanValue, modelDocument.value.plans);
+    const tool = draft.tools.find(item => item.name === "editDocument");
+    if (!tool) throw new Error("导演台编辑函数未注册");
+    const editResult = await tool.execute(args, signal);
+    const snapshot = draft.snapshot();
+    const planChanged = JSON.stringify(snapshot.plan) !== JSON.stringify(currentPlanValue ?? { tracks: [], cameraFrames: [] });
+    if (planChanged && !snapshot.valid) throw new Error(`摄影机方案不完整，未保存；请在本次 editDocument 操作中补齐必填字段：${snapshot.issues.join("；")}`);
+    if (!draft.sceneChanged && !planChanged) return { editResult, savedScene: false, savedPlan: false };
+    const saving = modelSaving.then(async () => {
+      signal?.throwIfAborted();
+      if (disposed || findNode(node.id) !== node) throw new Error("导演台节点已关闭，修改未保存");
+      const next: ModelDocument = { ...modelDocument.value, scene: snapshot.scene, plans: [...modelDocument.value.plans] };
+      let planId = currentPlan?.id;
+      if (planChanged) {
+        planId ??= crypto.randomUUID();
+        const plan = { ...directorPlanSchema.parse(snapshot.plan), id: planId, ...(currentPlan?.instruction ? { instruction: currentPlan.instruction } : {}) };
+        const index = next.plans.findIndex(item => item.id === planId);
+        if (index < 0) next.plans.push(plan);
+        else next.plans[index] = plan;
+      }
+      const checked = modelDocumentSchema.parse(next);
+      const path = await writeModel(files.getWorkspaceFiles(), checked);
+      if (disposed || findNode(node.id) !== node) throw new Error("导演台节点已关闭；模型文件已保存，请重新载入节点确认");
+      modelDocument.value = checked;
+      data.value.modelPath = path;
+      if (planId) data.value.selectedPlanId = planId;
+      return { path, planId };
+    });
+    modelSaving = saving.then(() => undefined, () => undefined);
+    const saved = await saving;
+    return { editResult, savedScene: draft.sceneChanged, savedPlan: planChanged, ...saved };
+  },
+});
+
+nodeTools.register({
+  name: "getH3CameraPrompt",
+  description: "把当前导演方案的摄影机关键帧转换为可直接并入 H3 提示词的机位、俯仰角、视场角、焦距估值和时间约束；不调用 Provider。",
+  parameters: z.strictObject({}),
+  async execute(_args, { signal }) {
+    signal?.throwIfAborted();
+    await modelReady;
+    if (modelError.value) throw new Error(`导演台模型无法读取：${modelError.value}`);
+    const plan = selectedPlan.value;
+    const frames = plan?.cameraFrames ?? [{ time: 0, view: { camera: scene.value.sceneConfig.camera, controls: scene.value.sceneConfig.controls }, easing: "cut" as const }];
+    const cameraFrames = frames.map((frame, index) => {
+      const { position } = frame.view.camera;
+      const { target } = frame.view.controls;
+      const horizontal = Math.hypot(position.x - target.x, position.z - target.z);
+      const pitch = Math.atan2(position.y - target.y, horizontal) * 180 / Math.PI;
+      const angle = pitch > 18 ? "俯拍" : pitch < -15 ? "仰拍" : "平视";
+      const focalLengthMm = 24 / (2 * Math.tan(frame.view.camera.fov * Math.PI / 360));
+      const point = (value: { x: number; y: number; z: number }) => `(${value.x.toFixed(2)}, ${value.y.toFixed(2)}, ${value.z.toFixed(2)})`;
+      return { order: index + 1, time: frame.time, cameraPosition: position, lookAt: target, angle,
+        fovDegrees: frame.view.camera.fov, approximateFocalLengthMm: Number(focalLengthMm.toFixed(1)), easing: frame.easing,
+        prompt: `t=${frame.time.toFixed(2)}s 机位${point(position)}，看向${point(target)}，${angle}，垂直视场角 ${frame.view.camera.fov}°，约等效 ${focalLengthMm.toFixed(1)}mm。` };
+    });
+    return { planId: plan?.id ?? null, planName: plan?.name ?? "当前固定机位", duration: plan?.duration ?? 0,
+      cameraFrames, prompt: `摄影机约束：按以下 3D 导演关键帧保持机位、视线和运镜顺序，不要改成其他角度。焦距为由视场角估算值。\n${cameraFrames.map(frame => frame.prompt).join("\n")}` };
+  },
+});
+
+nodeTools.register({
+  name: "exportImageReference",
+  description: "将此导演节点中已保存的摄像机关键帧按指定时刻渲染，并在画布创建原生图片参考节点；返回图片工作区路径和节点 ID，供后续登记 DramaAsset、关联 DramaShot。",
+  parameters: z.strictObject({ anchorId: z.string().min(1).max(100), aspect: z.number().min(0.25).max(4), time: z.number().min(0).max(300).optional() }),
+  async execute({ anchorId, aspect, time }, { signal }) {
+    signal?.throwIfAborted();
+    await modelReady;
+    if (modelError.value) throw new Error(`导演台模型无法读取：${modelError.value}`);
+    const anchor = anchors.value.find(item => item.id === anchorId);
+    if (!anchor) throw new Error("摄像机关键帧不存在，请先通过 readDocument 读取 anchors 并保存机位");
+    const result = await exportImage(anchor, aspect, time ?? anchor.time ?? 0);
+    signal?.throwIfAborted();
+    if (!result) throw new Error("关键帧图片未完成导出");
+    return result;
+  },
+});
+
 async function openEditor() {
   if (modelError.value) modelReady = loadModel();
   await modelReady;
@@ -251,6 +360,7 @@ async function exportToCanvas(kind: "image" | "video", key: string, aspect: numb
     committed = true;
     if (kind === "video") exportProgress.value = 100;
     ElMessage.success(`${kind === "image" ? "图片" : "视频"}已导出到画布`);
+    return { nodeId: id, path };
   } catch (error) {
     if (!disposed && !discarded) ElMessage.error(error instanceof Error ? error.message : "导出失败，请重试");
     if (exportNode && findNode(id) === exportNode) removeNodes(id);

@@ -716,15 +716,21 @@ export async function getMcpTools(): Promise<McpTool[]> {
     if (tools.some(tool => tool.name === operation.name)) continue;
     tools.push(wrapTool(operation.name, operation.description, z.toJSONSchema(operation.parameters), async (input, target, signal) => {
       const args = operation.parameters.parse(input);
+      if (operation.name === "nodeTools" && recordValue(args).name === "node:generateVideo" && nativeGptImage.isNativeGptImagePersonalMode()) {
+        throw new Error("个人本地模式的视频任务必须通过 nativeH3Video 批次确认入口提交");
+      }
       const { connection, directory } = await resolveTarget(target);
       if (!connection) throw new Error("请先打开 Toonflow 桌面或网页");
       return callControl(connection.id, operation.name, { ...args }, signal, directory);
     }));
   }
-  const editNodeSchema = canvasSchemas.nodeTools.safeExtend({
-    name: z.enum(["node:getConfig", "node:setConfig", "node:setImage", "node:setPrompt", "node:setText"]),
-  });
-  tools.push(wrapTool("editNode", "调用节点已注册的读取或编辑函数；仅允许配置、图片引用、提示词及文本操作，不允许媒体生成。调用前用 getNodeTools 获取目标节点函数及参数 schema。", z.toJSONSchema(editNodeSchema), async (input, target, signal) => {
+  const safeEditNodeNames = ["node:getConfig", "node:setConfig", "node:setImage", "node:setPrompt", "node:setText"] as const;
+  const editNodeNames = [
+    ...safeEditNodeNames,
+    "node:readDocument", "node:editDocument", "node:getH3CameraPrompt", "node:exportImageReference",
+  ] as const;
+  const editNodeSchema = canvasSchemas.nodeTools.safeExtend({ name: z.enum(editNodeNames) });
+  tools.push(wrapTool("editNode", "调用节点已注册的安全读取或编辑函数，包括3D导演台场景、镜头方案与摄影机提示词；此工具不提交AI媒体Provider任务。调用前用 getNodeTools 获取目标节点函数及参数 schema。", z.toJSONSchema(editNodeSchema), async (input, target, signal) => {
     const args = editNodeSchema.parse(input);
     const { connection, directory } = await resolveTarget(target);
     if (!connection) throw new Error("请先打开 Toonflow 桌面或网页");
@@ -784,9 +790,10 @@ export async function getMcpTools(): Promise<McpTool[]> {
       if (directory !== plan.directory || target.canvasId !== plan.canvasId) {
         throw new Error("准备任务的页面、工作区或画布已变化");
       }
-      const [node, status, configResult, edges] = await Promise.all([
-        readNode(plan.nodeId), readStatus(plan.nodeId), readConfig(plan.nodeId), readIncomingEdges(plan.nodeId),
-      ]);
+      const node = await readNode(plan.nodeId);
+      const status = await readStatus(plan.nodeId);
+      const configResult = await readConfig(plan.nodeId);
+      const edges = await readIncomingEdges(plan.nodeId);
       return { node, status, configResult, edges };
     };
     const ensureProjectRegistration = async (projectId: string, projectName: string) => {
@@ -842,7 +849,10 @@ export async function getMcpTools(): Promise<McpTool[]> {
         await ensureProjectRegistration(args.projectId, projectData.project.name);
         const targetShot = readDramaImageTarget(projectData.project, args.episodeId, args.nodeId, node);
         const review = await getDramaReviewStatus(projectData.files, projectData.project, args.episodeId);
-        if (review.gates.some(item => item.status !== "已通过")) throw new Error("当前剧集 G1–G4 尚未全部通过创作者审核，不能准备生图计划");
+        const requiredGates = personalMode ? review.gates.filter(item => item.gate === "G1") : review.gates;
+        if (!requiredGates.length || requiredGates.some(item => item.status !== "已通过")) {
+          throw new Error(personalMode ? "当前剧集 G1 剧本质量审核尚未通过，不能准备生图计划" : "当前剧集 G1–G4 尚未全部通过创作者审核，不能准备生图计划");
+        }
         const expectedCanvasId = `dramaCanvas${args.projectId.replaceAll("-", "")}${args.episodeId.replaceAll("-", "")}.json`;
         if (target.canvasId !== expectedCanvasId) throw new Error("Drama 生图节点必须位于其所属项目和剧集画布");
         const auth = await getSubscriptionStatus();
@@ -866,7 +876,9 @@ export async function getMcpTools(): Promise<McpTool[]> {
           providerLabel: model.providerLabel, modelId: model.modelId, modelLabel: model.label,
           count: 1 as const, size, ratio, quality: "auto", referenceVersions: references.map(item => item.versionId),
           referenceInputs: references, bindingHash: "", createdAt: 0, expiresAt: 0,
-          reviewRecordIds: review.gates.flatMap(item => item.items.map(target => target.recordId).filter((id): id is string => !!id)),
+          reviewRecordIds: review.gates.flatMap(item => item.items
+            .filter(target => target.objectId !== args.assetId && target.status === "已通过")
+            .map(target => target.recordId).filter((id): id is string => !!id)),
         };
         const existing = await nativeGptImage.getNativeGptImagePlanForNode(args.projectId, args.nodeId, directory, planInput);
         if (existing) return nativeGptImagePreview(existing.payload, existing.status, true);
@@ -1225,12 +1237,183 @@ export async function getMcpTools(): Promise<McpTool[]> {
       retryAllowed: false,
     };
   }));
+  const nativeH3VideoSchema = z.discriminatedUnion("action", [
+    z.strictObject({
+      action: z.literal("prepare"), projectId: z.uuid(), episodeId: z.uuid(),
+      items: z.array(z.strictObject({ nodeId: z.string().min(1).max(256), videoSegmentId: z.uuid() })).min(1).max(10),
+    }),
+    z.strictObject({
+      action: z.literal("execute"), projectId: z.uuid(), episodeId: z.uuid(),
+      items: z.array(z.strictObject({ nodeId: z.string().min(1).max(256), videoSegmentId: z.uuid() })).min(1).max(10),
+    }),
+    z.strictObject({
+      action: z.literal("status"), projectId: z.uuid(), episodeId: z.uuid(),
+      items: z.array(z.strictObject({ nodeId: z.string().min(1).max(256), videoSegmentId: z.uuid() })).min(1).max(10),
+    }),
+  ]);
+  tools.push(wrapTool("nativeH3Video", "复用 AutoDL 原生 H3 视频节点。prepare 只预检 Drama 审核状态、片段绑定、工作流、提示词、参数与参考图顺序，不提交任务；execute 先展示整批参数并等待一次创作者确认，任务持久化后用 status 查询。个人本地模式会拦截通用 generateVideo 入口，不创建或修改 H3 工作流。", z.toJSONSchema(nativeH3VideoSchema), async (input, target, signal) => {
+    const args = nativeH3VideoSchema.parse(input);
+    if (!nativeGptImage.isNativeGptImagePersonalMode() || localMcpRequest.getStore() !== true) {
+      throw new Error("H3 批量执行仅在受控的个人本地 MCP 模式中启用");
+    }
+    if (!target.connectionId || !target.directory || !target.canvasId) throw new Error("nativeH3Video 必须明确指定 connectionId、directory 与 canvasId");
+    const { connection, directory } = await resolveTarget(target);
+    if (!connection || !directory || connection.id !== target.connectionId || directory !== target.directory
+      || connection.state.canvasId !== target.canvasId) throw new Error("页面、工作区或画布已变化，请重新读取状态");
+    if (new Set(args.items.map(item => item.nodeId)).size !== args.items.length
+      || new Set(args.items.map(item => item.videoSegmentId)).size !== args.items.length) throw new Error("视频批次包含重复的节点或片段");
+    const callNodeTool = (nodeId: string, name: string) => callControl(connection.id, "nodeTools", { nodeId, name, args: {} }, signal, directory);
+    const readNode = async (nodeId: string) => {
+      const result = await callControl(connection.id, "getCanvasNodes", canvasOperationArgs("getCanvasNodes", {
+        canvasId: target.canvasId, nodeIds: [nodeId], fields: ["label", "type", "data", "outputs"],
+        dataKeys: ["prompt", "promptModel", "mediaTask", "dramaBinding"],
+      }) as Record<string, unknown>, signal, directory);
+      const nodes = controlDetails(result).nodes;
+      return Array.isArray(nodes) ? recordValue(nodes[0]) : {};
+    };
+    const readSnapshot = async (nodeId: string) => {
+      const node = await readNode(nodeId);
+      const configResult = await callNodeTool(nodeId, "node:getConfig");
+      const status = recordValue(await callNodeTool(nodeId, "node:getGenerationStatus"));
+      const edgeResult = await callControl(connection.id, "getCanvasEdges", canvasOperationArgs("getCanvasEdges", {
+        canvasId: target.canvasId, nodeIds: [nodeId], direction: "incoming", limit: 100,
+      }) as Record<string, unknown>, signal, directory);
+      return { node, configResult, config: recordValue(controlDetails(configResult).config), status, edges: controlDetails(edgeResult) };
+    };
+    const inspectOne = async (requested: { nodeId: string; videoSegmentId: string }, projectData: Awaited<ReturnType<typeof loadDramaProject>>) => {
+      const episode = requireEpisode(projectData.project, args.episodeId);
+      const segment = episode.videoSegments?.find(item => item.id === requested.videoSegmentId);
+      if (!segment || !segment.shotIds.length) throw new Error(`Drama 视频片段不存在或没有导演镜头：${requested.videoSegmentId}`);
+      const snapshot = await readSnapshot(requested.nodeId);
+      const nodeData = recordValue(snapshot.node.data);
+      const binding = recordValue(nodeData.dramaBinding);
+      if (snapshot.node.type !== "remote-videoGenerationNode" || binding.role !== "videoSegment"
+        || binding.projectId !== args.projectId || binding.episodeId !== args.episodeId || binding.videoSegmentId !== segment.id) {
+        throw new Error(`原生视频节点与 Drama 片段绑定不匹配：${requested.nodeId}`);
+      }
+      const prompt = segment.videoPrompt?.trim() || segment.videoPromptVersions?.at(-1)?.prompt.trim() || "";
+      const nodePrompt = typeof nodeData.prompt === "string" ? nodeData.prompt.trim() : "";
+      if (!prompt || nodePrompt !== prompt) throw new Error(`视频片段“${segment.name}”的 G4 提示词与原生节点不一致，请先同步提示词`);
+      const modelDetails = controlDetails(snapshot.configResult);
+      const models = Array.isArray(modelDetails.models) ? modelDetails.models.map(recordValue) : [];
+      const model = models.find(item => item.providerId === snapshot.config.providerId && item.modelId === snapshot.config.modelId);
+      if (snapshot.config.providerId !== "autodlComfyUi" || model?.type !== "video"
+        || !/\bh3\b|MiniMax/i.test(`${snapshot.config.modelId ?? ""} ${model.label ?? ""}`)) {
+        throw new Error(`原生视频节点必须选择实际 AutoDL H3 视频模型：${requested.nodeId}`);
+      }
+      const workflowId = typeof model.workflowId === "string" ? model.workflowId.trim() : "";
+      if (!workflowId) throw new Error(`AutoDL H3 模型未暴露真实 workflowId：${requested.nodeId}`);
+      const outputs = recordValue(snapshot.status.outputs);
+      const task = recordValue(snapshot.status.task);
+      if (snapshot.status.status !== "idle" || task.taskId || Object.keys(outputs).length) {
+        throw new Error(`节点已有任务、未知状态或输出，拒绝重复提交：${requested.nodeId}`);
+      }
+      if (!model) throw new Error(`H3 视频模型不在节点当前能力列表中：${requested.nodeId}`);
+      const references = Array.isArray(modelDetails.references) ? modelDetails.references.map(recordValue) : [];
+      const mediaReferences = references.filter(item => ["IMAGE", "VIDEO", "AUDIO"].includes(String(item.dataType)));
+      if (!mediaReferences.some(item => item.dataType === "IMAGE")) throw new Error(`AutoDL H3 节点至少需要一张 Drama 参考图片：${requested.nodeId}`);
+      const matchingModes = Array.isArray(modelDetails.matchingModes) ? modelDetails.matchingModes : [];
+      if (!matchingModes.some(mode => JSON.stringify(mode) === JSON.stringify(snapshot.config.mode))) {
+        throw new Error(`AutoDL H3 当前引用类型或数量与节点模式不匹配：${requested.nodeId}`);
+      }
+      const other = recordValue(snapshot.config.other);
+      const config = {
+        providerId: snapshot.config.providerId, modelId: snapshot.config.modelId, duration: snapshot.config.duration,
+        resolution: snapshot.config.resolution, ratio: snapshot.config.ratio, mode: snapshot.config.mode,
+        generateAudio: snapshot.config.generateAudio, other: snapshot.config.other,
+      };
+      const edgeRecords = Array.isArray(snapshot.edges.edges) ? snapshot.edges.edges : [];
+      const preview = {
+        nodeId: requested.nodeId, videoSegmentId: segment.id, name: segment.name, prompt,
+        providerId: String(snapshot.config.providerId), provider: String(model.providerLabel ?? "AutoDL ComfyUI"),
+        modelId: String(snapshot.config.modelId), model: String(model.label ?? snapshot.config.modelId), workflowId,
+        duration: Number(snapshot.config.duration) || 5,
+        resolution: snapshot.config.resolution ? String(snapshot.config.resolution)
+          : typeof other.megapixels === "number" ? `${other.megapixels} MP` : "未配置",
+        megapixels: typeof other.megapixels === "number" ? other.megapixels : null,
+        upscale: typeof other.upscale === "number" ? other.upscale : null,
+        ratio: String(other.aspectRatio ?? snapshot.config.ratio ?? "16:9"),
+        referenceCount: mediaReferences.length,
+        referenceOrder: mediaReferences.map((item, index) => ({ order: Number(item.order) || index + 1,
+          dataType: String(item.dataType), label: String(item.label ?? item.source ?? item.dataType) })),
+      };
+      const fingerprint = createHash("sha256").update(JSON.stringify({ preview, config, status: snapshot.status.status, task, outputs, edges: edgeRecords })).digest("hex");
+      return { ...preview, fingerprint };
+    };
+    const loadReviewedProject = async () => {
+      const projectData = await loadDramaProject(directory, args.projectId);
+      const review = await getDramaReviewStatus(projectData.files, projectData.project, args.episodeId);
+      if (review.gates.some(item => item.status !== "已通过")) throw new Error("当前剧集 G1–G4 尚未全部通过质量审核，不能提交 H3 视频");
+      return projectData;
+    };
+    if (args.action === "status") {
+      const projectData = await loadDramaProject(directory, args.projectId);
+      const episode = requireEpisode(projectData.project, args.episodeId);
+      const items = [];
+      for (const requested of args.items) {
+        const segment = episode.videoSegments?.find(item => item.id === requested.videoSegmentId);
+        if (!segment) throw new Error(`Drama 视频片段不存在：${requested.videoSegmentId}`);
+        const snapshot = await readSnapshot(requested.nodeId);
+        const binding = recordValue(recordValue(snapshot.node.data).dramaBinding);
+        if (binding.role !== "videoSegment" || binding.projectId !== args.projectId || binding.episodeId !== args.episodeId || binding.videoSegmentId !== segment.id) {
+          throw new Error(`原生视频节点与 Drama 片段绑定不匹配：${requested.nodeId}`);
+        }
+        items.push({ nodeId: requested.nodeId, videoSegmentId: requested.videoSegmentId, status: snapshot.status.status,
+          task: snapshot.status.task ?? null, outputs: snapshot.status.outputs ?? {} });
+      }
+      return { items, retryAllowed: false };
+    }
+    if (args.action === "prepare") {
+      const projectData = await loadDramaProject(directory, args.projectId);
+      const review = await getDramaReviewStatus(projectData.files, projectData.project, args.episodeId);
+      const items = [];
+      for (const requested of args.items) {
+        const item = await inspectOne(requested, projectData);
+        const { fingerprint: _fingerprint, ...preview } = item;
+        items.push(preview);
+      }
+      const pendingGates = review.gates.filter(item => item.status !== "已通过").map(item => ({ gate: item.gate, status: item.status }));
+      return { items, pendingGates, readyForBatch: pendingGates.length === 0, submitsTask: false };
+    }
+    const collect = async () => {
+      const projectData = await loadReviewedProject();
+      const items = [];
+      for (const requested of args.items) items.push(await inspectOne(requested, projectData));
+      return items;
+    };
+    const prepared = await collect();
+    const confirmation = recordValue(await callControl(connection.id, "nativeH3VideoBatchConfirmation", {
+      projectId: args.projectId, episodeId: args.episodeId, canvasId: target.canvasId,
+      items: prepared.map(({ fingerprint: _fingerprint, ...item }) => item),
+    }, signal, directory));
+    if (confirmation.confirmed !== true || confirmation.count !== prepared.length) throw new Error("H3 视频批次未获创作者确认");
+    const refreshed = await collect();
+    if (prepared.some((item, index) => item.fingerprint !== refreshed[index]?.fingerprint)) {
+      throw new Error("H3 批次确认期间，G1–G4、提示词、节点配置或任务状态发生变化；未提交视频");
+    }
+    const started = [];
+    for (const [index, item] of refreshed.entries()) {
+      try {
+        const projectData = await loadReviewedProject();
+        const latest = await inspectOne(item, projectData);
+        if (latest.fingerprint !== item.fingerprint) throw new Error("节点或审核状态已变化");
+        const result = await callNodeTool(item.nodeId, "node:generateVideo");
+        started.push({ nodeId: item.nodeId, videoSegmentId: item.videoSegmentId, result });
+      } catch (error) {
+        return { confirmedBatchSize: refreshed.length, started, failedNodeId: item.nodeId, notStarted: refreshed.slice(index + 1).map(next => next.nodeId),
+          status: "PARTIAL_OR_UNKNOWN", retryAllowed: false, message: error instanceof Error ? error.message : String(error),
+          recovery: "先对全部节点调用 action=status 并恢复原任务，不要重新提交已有任务。" };
+      }
+    }
+    return { confirmedBatchSize: refreshed.length, started, retryAllowed: false,
+      nextAction: "用 action=status 查询这些原生节点；各节点会持久化并恢复原任务。" };
+  }));
   const canvasBatchSchema = z.strictObject({ operations: z.array(z.discriminatedUnion("tool", [
     z.strictObject({ tool: z.literal("addNode"), args: canvasSchemas.addNode.safeExtend({ nodeId: z.string().min(1).max(256) }) }),
     z.strictObject({ tool: z.literal("renameNodes"), args: canvasSchemas.renameNodes }),
     z.strictObject({ tool: z.literal("moveNodes"), args: canvasSchemas.moveNodes }),
     z.strictObject({ tool: z.literal("connectNodes"), args: canvasSchemas.connectNodes }),
-    z.strictObject({ tool: z.literal("editNode"), args: editNodeSchema }),
+    z.strictObject({ tool: z.literal("editNode"), args: canvasSchemas.nodeTools.safeExtend({ name: z.enum(safeEditNodeNames) }) }),
   ])).min(1).max(25) });
   tools.push(wrapTool("applyCanvasBatch", "在当前画布顺序执行最多25项节点创建、改名、移动、连线或安全节点编辑；创建必须传稳定 nodeId。失败立即停止，返回已完成项、失败项及未执行项；已完成项不回滚。", z.toJSONSchema(canvasBatchSchema), async (input, target, signal) => {
     const { operations } = canvasBatchSchema.parse(input);

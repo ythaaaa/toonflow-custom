@@ -6,6 +6,7 @@ import { mkdtemp, mkdir, readFile, readdir, rm, writeAtomic } from "@toonflow/fi
 import { createDramaAsset, createDramaAssetImageVersion, createDramaProject, createEpisode, createScene, createSeason, createShot, createVideoSegment, updateVideoSegment, type DramaWorkspaceFiles } from "@toonflow/drama-workspace";
 import { openDatabase } from "@toonflow/multi-tenant-db";
 import type { AdminDatabase, NativeGptImagePlanPayload } from "@toonflow/multi-tenant-db";
+import conf from "@/utils/conf";
 import { isNativeGptImageProjectRegistered, nativeGptImageBindingHash } from "@/utils/nativeGptImage";
 import { linkDramaImageResult, readDramaImageTarget } from "@/utils/nativeGptImageDrama";
 import { assertSubscriptionImageExecutionSupported } from "@/utils/gptImageSubscription";
@@ -305,7 +306,31 @@ describe("原生会员生图计划安全边界", () => {
     expect(persisted?.payload.reviewRecordIds).toEqual(value.reviewRecordIds);
   });
 
-  test("未获官方支持的会员图片执行在任何网络请求之前被阻断", () => {
-    expect(() => assertSubscriptionImageExecutionSupported()).toThrow("未获官方图片生成接口支持");
+  test("个人本地模式允许通过既有 GPT 会员 Provider 执行图片生成", () => {
+    const settings = conf.get("settings", {});
+    const imageMode = process.env.TOONFLOW_NATIVE_GPT_IMAGE_MODE;
+    conf.set("settings", { ...settings, multiTenantEnabled: false });
+    process.env.TOONFLOW_NATIVE_GPT_IMAGE_MODE = "personal";
+    try {
+      expect(() => assertSubscriptionImageExecutionSupported()).not.toThrow();
+    } finally {
+      conf.set("settings", settings);
+      if (imageMode === undefined) delete process.env.TOONFLOW_NATIVE_GPT_IMAGE_MODE;
+      else process.env.TOONFLOW_NATIVE_GPT_IMAGE_MODE = imageMode;
+    }
+  });
+
+  test("个人图片模式不会绕过多租户模式的会员图片安全限制", () => {
+    const settings = conf.get("settings", {});
+    const imageMode = process.env.TOONFLOW_NATIVE_GPT_IMAGE_MODE;
+    conf.set("settings", { ...settings, multiTenantEnabled: true });
+    process.env.TOONFLOW_NATIVE_GPT_IMAGE_MODE = "personal";
+    try {
+      expect(() => assertSubscriptionImageExecutionSupported()).toThrow("未获官方图片生成接口支持");
+    } finally {
+      conf.set("settings", settings);
+      if (imageMode === undefined) delete process.env.TOONFLOW_NATIVE_GPT_IMAGE_MODE;
+      else process.env.TOONFLOW_NATIVE_GPT_IMAGE_MODE = imageMode;
+    }
   });
 });
