@@ -1,17 +1,14 @@
-import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { dirname, join } from "node:path";
 import { mkdir, readFile, unlink, writeAtomic } from "@toonflow/file";
 import conf from "@/utils/conf";
 
 const callbackPort = Number(process.env.TOONFLOW_GPT_IMAGE_CALLBACK_PORT ?? 1455);
-const redirectUri = `http://127.0.0.1:${callbackPort}/auth/callback`;
-const dynamicClientId = "dynamic_agent_client";
-const agentNameHint = "Toonflow";
-const resource = "https://api.openai.com/v1";
-const authScope = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
-const authUrl = "https://auth.openai.com/api/accounts/authorize";
-const tokenUrl = "https://auth.openai.com/api/accounts/oauth/token";
+const redirectUri = `http://localhost:${callbackPort}/auth/callback`;
+const clientId = "app_EMoamEEZ73f0CkXaXp7hrann";
+const authUrl = "https://auth.openai.com/oauth/authorize";
+const tokenUrl = "https://auth.openai.com/oauth/token";
 const generationUrl = "https://chatgpt.com/backend-api/codex/images/generations";
 const editsUrl = "https://chatgpt.com/backend-api/codex/images/edits";
 const defaultModel = "gpt-image-2";
@@ -28,16 +25,12 @@ const ratioSizes: Record<string, readonly string[]> = {
 };
 const directory = join(dirname(conf.path), "gptImageSubscription");
 const authPath = join(directory, "auth.json");
-const hostIdPath = join(directory, "hostId");
-const registrationPath = join(directory, "registration.json");
 type AuthRecord = { accessToken: string; refreshToken: string; expiresAt: number; authorizedAt?: number; accountId?: string; email: string; clientId?: string; idToken?: string; scopes?: string[]; subject?: string };
-type LoginAttempt = { verifier: string; nonce: string; redirectUri: string; clientId: string; dynamicRegistration: boolean; expiresAt: number };
+type LoginAttempt = { verifier: string; expiresAt: number };
 type Input = { model: string; prompt: string; ratio?: string; size?: string; quality?: string; images?: MediaInput[] };
 const pending = new Map<string, LoginAttempt>();
 let callbackServer: Server | undefined;
 let refreshPromise: Promise<AuthRecord> | undefined;
-let hostIdPromise: Promise<string> | undefined;
-let jwksCache: { expiresAt: number; keys: Array<Record<string, unknown>> } | undefined;
 
 function decodeJwtPayload(token: string): Record<string, unknown> {
   const part = token.split(".")[1];
@@ -54,49 +47,6 @@ function accountId(token: string) {
 function email(token: string) {
   const value = decodeJwtPayload(token).email;
   return typeof value === "string" ? value : "";
-}
-function getHostId() {
-  if (!hostIdPromise) {
-    hostIdPromise = (async () => {
-      try {
-        const value = (await readFile(hostIdPath, "utf8")).trim();
-        if (/^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) return value;
-        throw new Error("GPT Image OAuth 主机标识格式无效");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
-      await mkdir(directory, { recursive: true, mode: 0o700 });
-      const value = `urn:uuid:${randomUUID()}`;
-      await writeAtomic(hostIdPath, `${value}\n`, { mode: 0o600 });
-      return value;
-    })().catch(error => {
-      hostIdPromise = undefined;
-      throw error;
-    });
-  }
-  return hostIdPromise;
-}
-async function verifyIdToken(token: string, clientId: string, nonce?: string) {
-  const parts = token.split(".");
-  if (parts.length !== 3) throw new Error("OAuth 响应中的 ID Token 格式无效");
-  const header = JSON.parse(Buffer.from(parts[0]!, "base64url").toString("utf8")) as { alg?: unknown; kid?: unknown };
-  if (header.alg !== "RS256" || typeof header.kid !== "string") throw new Error("OAuth ID Token 签名算法无效");
-  if (!jwksCache || jwksCache.expiresAt <= Date.now()) {
-    const response = await fetch("https://auth.openai.com/.well-known/jwks.json", { signal: AbortSignal.timeout(10000) });
-    const body = await response.json().catch(() => ({})) as { keys?: Array<Record<string, unknown>> };
-    if (!response.ok || !Array.isArray(body.keys)) throw new Error("无法读取 ChatGPT OAuth 签名密钥");
-    jwksCache = { expiresAt: Date.now() + 5 * 60 * 1000, keys: body.keys };
-  }
-  const jwk = jwksCache.keys.find(item => item.kid === header.kid && item.kty === "RSA" && item.use === "sig");
-  if (!jwk || !verify("RSA-SHA256", Buffer.from(`${parts[0]}.${parts[1]}`), createPublicKey({ key: jwk as never, format: "jwk" }), Buffer.from(parts[2]!, "base64url")))
-    throw new Error("OAuth ID Token 签名无效");
-  const claims = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as Record<string, unknown>;
-  const audience = claims.aud;
-  if (claims.iss !== "https://auth.openai.com" || !(audience === clientId || Array.isArray(audience) && audience.includes(clientId)) ||
-      typeof claims.sub !== "string" || typeof claims.exp !== "number" || claims.exp <= Date.now() / 1000 ||
-      typeof claims.nbf === "number" && claims.nbf > Date.now() / 1000 || nonce && claims.nonce !== nonce)
-    throw new Error("OAuth ID Token 身份或有效期校验失败");
-  return claims;
 }
 function safeMessage(value: unknown, auth?: AuthRecord) {
   let message = value instanceof Error ? value.message : String(value);
@@ -123,21 +73,6 @@ async function readAuth(): Promise<AuthRecord | undefined> {
     scopes: Array.isArray(value.scopes) && value.scopes.every(item => typeof item === "string") ? value.scopes : undefined,
     subject: typeof value.subject === "string" ? value.subject : undefined };
 }
-async function readRegisteredClientId() {
-  let content: string;
-  try { content = await readFile(registrationPath, "utf8"); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-  const value = JSON.parse(content) as { clientId?: unknown };
-  return typeof value.clientId === "string" && /^oaiapp_[A-Za-z0-9]+$/.test(value.clientId) ? value.clientId : undefined;
-}
-async function writeRegisteredClientId(clientId: string) {
-  if (!/^oaiapp_[A-Za-z0-9]+$/.test(clientId)) throw new Error("ChatGPT 动态注册返回的客户端 ID 无效");
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  await writeAtomic(registrationPath, `${JSON.stringify({ clientId })}\n`, { mode: 0o600 });
-}
 async function writeAuth(value: AuthRecord) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await writeAtomic(authPath, `${JSON.stringify(value)}\n`, { mode: 0o600 });
@@ -149,31 +84,27 @@ async function exchange(fields: Record<string, string>) {
   if (!response.ok || typeof body.access_token !== "string") throw new Error(`ChatGPT OAuth failed (HTTP ${response.status}): ${typeof body.error_description === "string" ? body.error_description : typeof body.error === "string" ? body.error : "invalid token response"}`);
   return body;
 }
-async function storeTokenResponse(body: Record<string, unknown>, clientId: string, nonce?: string, prior?: AuthRecord) {
+async function storeTokenResponse(body: Record<string, unknown>, prior?: AuthRecord) {
   const accessToken = String(body.access_token ?? "");
   const refreshToken = typeof body.refresh_token === "string" && body.refresh_token ? body.refresh_token : prior?.refreshToken ?? "";
-  const idToken = typeof body.id_token === "string" ? body.id_token : prior?.idToken ?? "";
-  if (!idToken) throw new Error("OAuth 响应缺少 ID Token");
-  const claims = await verifyIdToken(idToken, clientId, nonce);
-  const subject = typeof claims.sub === "string" ? claims.sub : "";
-  const scopes = typeof body.scope === "string" ? body.scope.split(/\s+/).filter(Boolean) : prior?.scopes ?? [];
-  if (!scopes.includes("chatgpt.tokens.use.direct")) throw new Error("ChatGPT 授权未包含计划图片服务所需权限");
-  if (!subject || prior?.subject && prior.subject !== subject) throw new Error("重新授权返回了不同的 ChatGPT 账户");
+  const idToken = typeof body.id_token === "string" ? body.id_token : "";
+  const imageAccountId = prior?.accountId || accountId(accessToken) || accountId(idToken);
   const value: AuthRecord = { accessToken, refreshToken, expiresAt: Date.now() + (Number(body.expires_in) || 3600) * 1000,
     authorizedAt: prior ? prior.authorizedAt : Date.now(),
-    accountId: accountId(accessToken) || accountId(idToken), email: typeof claims.email === "string" ? claims.email : prior?.email ?? email(accessToken),
-    clientId, idToken, scopes, subject };
-  if (!value.accessToken || !value.refreshToken) throw new Error("OAuth 响应缺少 access_token 或 refresh_token");
+    accountId: imageAccountId, email: prior?.email || email(idToken) || email(accessToken) };
+  if (!value.accessToken || !value.refreshToken || !value.accountId)
+    throw Object.assign(new Error("OAuth 响应缺少图片服务所需的账户信息"), { code: "GPT_IMAGE_ACCOUNT_ID_REQUIRED", status: 503 });
   await writeAuth(value);
   return value;
 }
 async function freshAuth() {
   const auth = await readAuth();
   if (!auth) throw new Error("请先在 Toonflow 中完成独立 ChatGPT 授权");
+  if (!auth.accountId) throw Object.assign(new Error("该 ChatGPT 授权不包含当前图片接口要求的账户信息，已阻止发送图片请求"),
+    { code: "GPT_IMAGE_ACCOUNT_ID_REQUIRED", status: 503 });
   if (auth.expiresAt > Date.now() + 60000) return auth;
-  if (!auth.clientId) throw new Error("授权记录缺少 OAuth 客户端 ID，请重新登录 ChatGPT");
-  refreshPromise ??= exchange({ grant_type: "refresh_token", client_id: auth.clientId, refresh_token: auth.refreshToken, resource })
-    .then(body => storeTokenResponse(body, auth.clientId!, undefined, auth)).finally(() => { refreshPromise = undefined; });
+  refreshPromise ??= exchange({ grant_type: "refresh_token", client_id: clientId, refresh_token: auth.refreshToken })
+    .then(body => storeTokenResponse(body, auth)).finally(() => { refreshPromise = undefined; });
   return refreshPromise;
 }
 function imageInfo(bytes: Buffer) {
@@ -330,22 +261,13 @@ export async function startSubscriptionLogin() {
   const verifier = randomBytes(32).toString("base64url");
   const challenge = createHash("sha256").update(verifier).digest("base64url");
   const state = randomBytes(32).toString("base64url");
-  const nonce = randomBytes(32).toString("base64url");
-  const prior = await readAuth();
-  const hostId = await getHostId();
-  const clientId = prior?.clientId || await readRegisteredClientId() || dynamicClientId;
-  const dynamicRegistration = clientId === dynamicClientId;
-  pending.set(state, { verifier, nonce, redirectUri, clientId, dynamicRegistration, expiresAt: Date.now() + 10 * 60 * 1000 });
+  pending.set(state, { verifier, expiresAt: Date.now() + 10 * 60 * 1000 });
   for (const [key, value] of pending) if (value.expiresAt < Date.now()) pending.delete(key);
   const url = new URL(authUrl);
-  const fields: Record<string, string> = { client_id: clientId, response_type: "code", redirect_uri: redirectUri, scope: authScope,
-    resource, state, nonce, code_challenge: challenge, code_challenge_method: "S256", ext_agent_host_id: hostId,
-    id_token_add_organizations: "true" };
-  if (dynamicRegistration) fields.agent_name_hint = agentNameHint;
-  else {
-    if (prior?.idToken) fields.id_token_hint = prior.idToken;
-    if (prior?.email) fields.login_hint = prior.email;
-  }
+  const fields = { client_id: clientId, response_type: "code", redirect_uri: redirectUri,
+    scope: "openid profile email offline_access api.connectors.read api.connectors.invoke",
+    code_challenge: challenge, code_challenge_method: "S256", state, id_token_add_organizations: "true",
+    codex_cli_simplified_flow: "true", originator: "codex_cli_rs" };
   for (const [key, value] of Object.entries(fields)) url.searchParams.set(key, value);
   return { url: url.toString() };
 }
@@ -367,16 +289,13 @@ export async function startSubscriptionCallbackServer() {
     const code = url.searchParams.get("code") ?? "";
     if (!attempt || attempt.expiresAt < Date.now()) { res.writeHead(400, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(callbackHtml("登录状态无效或已过期，请返回 Toonflow 重新发起授权。")); return; }
     if (url.searchParams.has("error")) { res.writeHead(400, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(callbackHtml("ChatGPT 授权未完成，请返回 Toonflow 重新发起授权。")); return; }
-    const returnedClientId = url.searchParams.get("client_id") ?? "";
-    const clientId = attempt.dynamicRegistration ? returnedClientId : returnedClientId || attempt.clientId;
-    if (!code || !clientId || !attempt.dynamicRegistration && returnedClientId && returnedClientId !== attempt.clientId) {
-      res.writeHead(400, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(callbackHtml("ChatGPT 授权响应缺少有效的客户端信息，请返回 Toonflow 重新发起授权。"));
+    if (!code) {
+      res.writeHead(400, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(callbackHtml("ChatGPT 授权响应缺少有效授权码，请返回 Toonflow 重新发起授权。"));
       return;
     }
     try {
-      if (attempt.dynamicRegistration) await writeRegisteredClientId(clientId);
-      const token = await exchange({ grant_type: "authorization_code", client_id: clientId, code, redirect_uri: attempt.redirectUri, code_verifier: attempt.verifier, resource });
-      await storeTokenResponse(token, clientId, attempt.nonce);
+      const token = await exchange({ grant_type: "authorization_code", client_id: clientId, code, redirect_uri: redirectUri, code_verifier: attempt.verifier });
+      await storeTokenResponse(token);
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(callbackHtml("授权已完成。"));
     } catch (error) {
       res.writeHead(502, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(callbackHtml(`授权未完成：${safeMessage(error)}`));
